@@ -67,6 +67,38 @@ Two structural validation gaps follow:
    -phase velocity excursion (phase 0 or 1) passes `check<>` as well; the same
    blind spot exists for the first jerk phase of velocity-interface profiles.
 
+## Quantified findings (validation-oracle sweep, 2000 random velocity inputs)
+
+Classification: **A** = initial state and target both inside the limits, yet
+the returned trajectory violates a limit (solver bug); **B** = target outside
+the limits, accepted and chased through the limits (missing input validation);
+**C** = initial state outside the limits with violations persisting after the
+brake phase.
+
+    A: 270 / 2000   (13.5%)
+    B: 559 / 2000   (28.0%)
+    C: 124 / 2000   (6.2%)
+
+Root causes, in fix order:
+
+1. **B -- `validate` never checks velocity-interface targets against the
+   limits.** The target-state checks sit inside the `ControlInterface::Position`
+   branch; for the velocity interface only NaN tests run. Fix: mirror the
+   position checks (`vf` within `[vMin, vMax]`, `af` within `[aMin, aMax]`).
+2. **A -- `check_for_velocity` contains no velocity-limit test**, so any
+   candidate shape the search emits is accepted regardless of mid-phase
+   overshoot (#213 peaks at exactly `vMax + aMax^2/(2*jMax)`-class values).
+   Fix: thread `vMax/vMin` into the search and reject candidates whose phase
+   boundaries or interior extrema leave the box. This alone converts the
+   failures into errors (safe, but the inputs still do not solve).
+3. **A -- the search itself lacks the families those inputs need.** For #213's
+   input, reaching `(vf, af)` requires at least four jerk segments (the
+   acceleration must swing past its lower bound and return); two- and three-
+   -segment fallbacks were implemented and verified insufficient. The complete
+   fix is a family extension of `VelocityThirdOrderStep1` comparable to the
+   position interface's table above; newer upstream versions rewrote this area
+   and are the natural reference.
+
 ## Tooling
 
 `test/validation_oracle.cpp` (binary `validation-oracle`) implements the
