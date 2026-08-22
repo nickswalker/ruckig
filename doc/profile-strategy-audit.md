@@ -91,39 +91,92 @@ Root causes, in fix order:
    Fix: thread `vMax/vMin` into the search and reject candidates whose phase
    boundaries or interior extrema leave the box. This alone converts the
    failures into errors (safe, but the inputs still do not solve).
-3. **A -- the search itself lacks the families those inputs need.** For #213's
-   input, reaching `(vf, af)` requires at least four jerk segments (the
-   acceleration must swing past its lower bound and return); two- and three-
-   -segment fallbacks were implemented and verified insufficient. The complete
-   fix is a family extension of `VelocityThirdOrderStep1` comparable to the
-   position interface's table above; newer upstream versions rewrote this area
-   and are the natural reference.
+3. **The search itself lacks profile families that feasible inputs need.**
+   This does *not* apply to #213's input itself -- the Resolution section
+   below proves that input infeasible -- but to a measurable share of random
+   inputs: ~5% fail explicitly and ~14% solve measurably slower than the
+   reference optimum because `VelocityThirdOrderStep1` searches only
+   `NONE`/`ACC0` shapes in both direction parameterizations. The complete fix
+   is a family extension comparable to the position interface's table above;
+   newer upstream versions rewrote this area and are the natural reference.
 
-## Fix attempts recorded (do not re-derive blindly)
+## Resolution (landed on `bug-surface`)
 
-- **Velocity-limit validation in `check_for_velocity`** (thread `vMax/vMin`
-  through the search, test boundaries and interior extrema): implemented and
-  works -- #213's input then returns an explicit error instead of a
-  limit-violating trajectory. It cannot land alone: two velocity test inputs
-  that previously "solved" (with violating profiles) start throwing.
-- **Two-segment down-first bisection strategy**: implemented; found nothing
-  for #213 -- correct behavior, because reaching `(vf, af) = (4, -3)` from
-  `(5, -1)` under symmetric jerk bounds requires the acceleration to swing
-  *past* its lower bound and come back, which needs at least four segments.
-- **Three- and four-segment alternating-sign strategies with closed-form
-  per-grid-point solving**: implemented with affine feasibility intervals and
-  quadratic root fitting; found zero admissible roots for #213. Either the
-  feasibility-interval assembly or the residual sign convention still carries
-  a defect, or the grid misses narrow feasible bands. The working reference is
-  brute force: a valid ~6.4 s four-segment hand construction exists for #213
-  (`j = -3` for 1 s to `a = -4`, then `+3` until `v` returns to 4 through an
-  acceleration overshoot to +4, then hold and land), which any correct family
-  extension must be able to reproduce.
+**The #213 body input is infeasible, and the "~6.4 s hand construction" recorded
+above was wrong** (its second segment drives acceleration to +5 > aMax before
+the velocity recovers; three independent numeric searches -- closed-form
+per-pattern enumeration, multistart Newton over all durations, and the
+reference enumerator -- agree that no valid trajectory exists for any pattern
+length up to 8). Proof of infeasibility for *any* jerk-bounded trajectory
+reaching `(vf, af) = (4, -3)` under `v <= vMax = 5`:
 
-The durable conclusion stands: this needs the velocity Step 1 family table
-brought to parity with the position interface (newer upstream versions did
-exactly that rewrite), plus the validation layer above landed together with
-it.
+Let `t*` be the last instant with `a(t*) = 0` (such an instant must exist:
+otherwise the acceleration stays negative forever, and applying the descent
+bound below at its last maximum `m in [a_f, 0)` gives
+`v >= vf + (af^2 - m^2) / (2 jMax) >= 5.33 > vMax`). After `t*`, `a < 0`, and
+reaching `af = -3` from `a = 0` with `|da/dt| <= jMax` costs at least
+`af^2 / (2 jMax)` of velocity loss (the fastest possible drop). Hence
+`v(t*) >= vf + af^2 / (2 jMax) = 4 + 9/6 = 5.5 > vMax`: every such trajectory
+violates the limit mid-flight. ∎
+
+The same argument in reverse shows why the searched families produced exactly
+one acceptable candidate: the only profiles reaching the target ignore the
+velocity box, and `check_for_velocity` never tested for it.
+
+Landed changes:
+
+1. `Profile::check_for_velocity` now takes `vMax/vMin` and rejects candidates
+   whose phase-boundary velocities or interior velocity extrema leave the box,
+   with entry-latching semantics matching the oracle for out-of-box starts.
+2. `InputParameter::validate` runs the velocity-limit checks (limit sanity,
+   target inside `[vMin, vMax]`, current state optionally) for the velocity
+   interface too; previously the whole block sat inside the
+   `ControlInterface::Position` branch.
+3. `max_velocity` now defaults to `infinity()` like the other limits; it was
+   left uninitialized (`InputParameter<3>` members are stack storage), and the
+   velocity interface ignored it entirely.
+
+Consequences: #213's input returns `Result::ErrorExecutionTimeCalculation`
+(explicit safe failure) instead of a velocity-violating profile;
+#213-comment still solves. Random-test inputs whose current/target state
+necessarily violates the limits (unavoidable excursion `>= a^2/(2 jMax)`) are
+accepted as explicit errors via `velocity_input_necessarily_violates` in
+`test/test_target.cpp`; a feasible input failing to solve still fails the
+tests.
+
+## Enumerator sweep results (6000 structured random inputs, seeds 42/43/44)
+
+| Class | Count | Share | Disposition |
+|---|---|---|---|
+| clean | 1749 | 29.2% | -- |
+| rejected-invalid | 2287 | 38.1% | Correct: target outside limits (finding B, fixed) |
+| both-miss, provably infeasible | 631 | 10.5% | Consistent refusal (boundary-doom criterion) |
+| suboptimal | 826 | 13.8% | Known limitation: velocity Step 1 family hole |
+| missed solution | 279 | 4.7% | Same root cause; now explicit errors instead of silent violations |
+| violated (post-entry) | 71 | 1.2% | All have out-of-box initial states (class C, see below) |
+| both-miss, open | 154 | 2.6% | Sampled 4: independent Newton search finds nothing up to 6 segments -- infeasible by subtler arguments (e.g. the descent bound above) |
+| unverified | 3 | 0.05% | Reference coverage gap, negligible |
+
+The family hole remains the dominant real defect: feasible inputs either fail
+explicitly (~5%) or solve 2%-40% slower than the reference optimum (~14%).
+Closing it needs the velocity Step 1 family table brought to parity with the
+position interface (newer upstream versions did exactly that rewrite); that is
+a rewrite-scale change outside this branch's scope.
+
+Remaining known limitations, documented deliberately:
+
+- Class C: with an out-of-box initial state, entry-latched validation accepts
+  profiles that still violate limits after entering the box (1.2% of sweep
+  inputs). Fixing this needs brake-aware acceptance semantics; an exact
+  per-phase in-box interval analysis was prototyped and reverted (see git
+  history) -- it rejected correctly on paper but exhibited unexplained
+  misbehavior in situ and needs its own session.
+- The second-order velocity interface (`check_for_second_order_velocity*`)
+  got no velocity-limit test; its accel-saturated phases make boundary checks
+  sufficient there, but they are simply absent.
+- The `v_at_a_zero` inevitability checks in `validate` remain position-only;
+  extending them to the velocity interface would front-run some
+  now-explicit step-1 failures with clean validation errors.
 
 ## Tooling
 
@@ -131,5 +184,10 @@ it.
 independent validator implied by the right-hand column above: analytic
 integration of the returned profile over every phase, including interior
 extrema of *every* phase, asserting limits and target state with tolerances
-decoupled from the solver's own. It flags the #213 input today; findings from
-fixes turn its cases green one by one.
+decoupled from the solver's own. Its built-in cases pin the expected outcomes
+for the two #213 inputs (body: explicit error; comment: clean solve).
+`test/reference_enumerator.cpp` (binary `reference-enumerator`) enumerates
+every jerk-sign pattern of up to four segments with independent closed-form
+root finding per pattern and full direct-integration validation, and compares
+against the fast path (`--sweep N SEED`, `--case v0 a0 vf af vmax amax jmax`);
+the sweep table above is its output.

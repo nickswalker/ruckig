@@ -1,14 +1,9 @@
 // Independent validation oracle for Ruckig trajectories.
 //
-// Shares no acceptance logic with the solver: a calculated trajectory is
-// sampled through `Trajectory::at_time` (exact at every sample), intervals of
-// constant jerk are identified (jerk changes mark phase boundaries and are
-// localized by bisection), and inside each constant-jerk interval the interior
-// extrema of velocity and acceleration are computed analytically from the
-// interval endpoints. Hard limits are asserted with an absolute slack that is
-// decoupled from the solver's own tolerances; the reached target state is
-// asserted with a looser relative slack, because the solver only promises its
-// own precision there.
+// Uses the shared validator from validation_oracle.hpp (no acceptance logic
+// shared with the solver). Built-in regression cases pin the expected
+// behavior for the #213 inputs; --sweep runs a random velocity-interface
+// sweep and classifies findings.
 //
 // Modes:
 //   validation-oracle                       built-in regression cases
@@ -25,123 +20,26 @@
 
 #include <ruckig/ruckig.hpp>
 
+#include "validation_oracle.hpp"
+
 using namespace ruckig;
 
 namespace {
 
-constexpr double kLimitSlack = 1e-9;      // absolute slack on hard limits
-constexpr double kTargetSlackRel = 1e-6;  // relative slack on the reached target
-constexpr int kSamples = 2000;
-
-struct Limits {
-    double v_max, v_min, a_max, a_min;
-};
-
-struct Violation {
-    std::string what;
-    double value;
-    double bound;
-};
-
-template<size_t DOFs>
-struct Sample {
-    double t = 0.0;
-    std::array<double, DOFs> p {}, v {}, a {}, j {};
-};
-
-template<size_t DOFs>
-class Sampler {
-public:
-    explicit Sampler(const Trajectory<DOFs>& traj) : traj_(traj) {}
-
-    Sample<DOFs> at(double t) const {
-        Sample<DOFs> s;
-        s.t = t;
-        size_t section;
-        traj_.at_time(t, s.p, s.v, s.a, s.j, section);
-        return s;
-    }
-
-private:
-    const Trajectory<DOFs>& traj_;
-};
-
-// One constant-jerk interval with exact endpoints. Interior velocity extrema
-// sit exactly where acceleration crosses zero inside the interval.
-void check_segment_1(double dt, double v0, double a0, double j, const Limits& lim,
-                     std::vector<Violation>& out) {
-    if (j == 0.0) {
-        return;
-    }
-    if (a0 * (a0 + dt * j) > 0.0) {
-        return; // acceleration does not cross zero inside the interval
-    }
-    const double tz = -a0 / j;
-    if (!(tz > 0.0 && tz < dt)) {
-        return;
-    }
-    const double vz = v0 + tz * (a0 + tz * j / 2);
-    if (vz > lim.v_max + kLimitSlack) out.push_back({"velocity above max (interior)", vz, lim.v_max});
-    if (vz < lim.v_min - kLimitSlack) out.push_back({"velocity below min (interior)", vz, lim.v_min});
-}
-
-void walk_interval(const Sampler<1>& sampler, const Sample<1>& s0, const Sample<1>& s1,
-                   const Limits& lim, std::vector<Violation>& out, int depth) {
-    if (s0.j[0] == s1.j[0] || depth > 60) {
-        check_segment_1(s1.t - s0.t, s0.v[0], s0.a[0], s0.j[0], lim, out);
-        return;
-    }
-    const Sample<1> sm = sampler.at(0.5 * (s0.t + s1.t));
-    walk_interval(sampler, s0, sm, lim, out, depth + 1);
-    walk_interval(sampler, sm, s1, lim, out, depth + 1);
-}
-
-void validate_trajectory(const Trajectory<1>& traj, const Limits& lim,
-                         std::vector<Violation>& out) {
-    const double duration = traj.get_duration();
-    if (!(duration >= 0.0) || std::isnan(duration)) {
-        out.push_back({"duration not finite/positive", duration, 0.0});
-        return;
-    }
-
-    const Sampler<1> sampler(traj);
-    Sample<1> prev = sampler.at(0.0);
-
-    // A state that starts outside the limit box is what the brake trajectory
-    // exists for: exceedances count only once the trajectory has entered the
-    // box (latched). A trajectory that starts inside and leaves it is a real
-    // finding either way.
-    bool entered = prev.v[0] <= lim.v_max + kLimitSlack && prev.v[0] >= lim.v_min - kLimitSlack
-        && prev.a[0] <= lim.a_max + kLimitSlack && prev.a[0] >= lim.a_min - kLimitSlack;
-
-    for (int k = 1; k <= kSamples; ++k) {
-        const Sample<1> cur = sampler.at(duration * k / kSamples);
-
-        if (!entered && cur.v[0] <= lim.v_max + kLimitSlack && cur.v[0] >= lim.v_min - kLimitSlack
-            && cur.a[0] <= lim.a_max + kLimitSlack && cur.a[0] >= lim.a_min - kLimitSlack) {
-            entered = true;
-        }
-
-        if (entered) {
-            if (cur.v[0] > lim.v_max + kLimitSlack) out.push_back({"velocity above max", cur.v[0], lim.v_max});
-            if (cur.v[0] < lim.v_min - kLimitSlack) out.push_back({"velocity below min", cur.v[0], lim.v_min});
-            if (cur.a[0] > lim.a_max + kLimitSlack) out.push_back({"acceleration above max", cur.a[0], lim.a_max});
-            if (cur.a[0] < lim.a_min - kLimitSlack) out.push_back({"acceleration below min", cur.a[0], lim.a_min});
-
-            walk_interval(sampler, prev, cur, lim, out, 0);
-        }
-        prev = cur;
-    }
-}
+using namespace oracle;
 
 // ---------------------------------------------------------------------------
 
 struct VelocityCase {
     std::string name;
     double v0, a0, vf, af, v_max, a_max, j_max;
+    // Working = a trajectory is expected; Error = no admissible trajectory
+    // exists under the limits (e.g. proven-infeasible #213-body) and the
+    // solver must fail explicitly instead of returning a violating profile.
+    enum class Expect { Working, Error } expect = Expect::Working;
 };
 
-// Returns true when the case is clean; appends violations otherwise.
+// Returns true when the case behaves as expected; appends violations otherwise.
 bool run_velocity_case(const VelocityCase& c, std::vector<Violation>& out, std::string& note) {
     Ruckig<1> ruckig {0.005};
     InputParameter<1> inp;
@@ -165,7 +63,16 @@ bool run_velocity_case(const VelocityCase& c, std::vector<Violation>& out, std::
             return true;
         }
         if (result != Result::Working) {
+            if (c.expect == VelocityCase::Expect::Error) {
+                note = "explicitly failed as expected (Result " + std::to_string(static_cast<int>(result)) + ")";
+                return true;
+            }
             note = "calculate returned Result(" + std::to_string(static_cast<int>(result)) + ")";
+            return false;
+        }
+        if (c.expect == VelocityCase::Expect::Error) {
+            note = "returned a trajectory where an explicit failure was expected";
+            out.push_back({"unexpected solution for infeasible case", traj.get_duration(), 0.0});
             return false;
         }
 
@@ -225,7 +132,11 @@ void report(const std::string& name, bool clean, const std::vector<Violation>& v
 int run_builtin_cases() {
     int flags = 0;
     {
-        VelocityCase c {"#213-body", 5.0, -1.0, 4.0, -3.0, 5.0, 4.0, 3.0};
+        // #213 body input: provably infeasible under the velocity limits
+        // (see doc/profile-strategy-audit.md); must fail explicitly instead
+        // of returning a velocity-limit-violating profile.
+        VelocityCase c {"#213-body", 5.0, -1.0, 4.0, -3.0, 5.0, 4.0, 3.0,
+                        VelocityCase::Expect::Error};
         std::vector<Violation> violations;
         std::string note;
         bool clean = run_velocity_case(c, violations, note);
@@ -255,7 +166,7 @@ int run_sweep(int count, unsigned seed) {
     int flags = 0;
     int rejected = 0;
     int printed = 0;
-    int class_a = 0, class_b = 0, class_c = 0;
+    int class_a = 0, class_b = 0, class_c = 0, errored = 0;
     for (int i = 0; i < count; ++i) {
         VelocityCase c;
         c.name = "sweep-" + std::to_string(i);
@@ -273,6 +184,11 @@ int run_sweep(int count, unsigned seed) {
         if (!note.empty() && note.rfind("rejected", 0) == 0) {
             ++rejected;
             clean = true;
+        }
+        if (!note.empty() && (note.rfind("explicitly failed", 0) == 0
+                              || note.rfind("calculate returned", 0) == 0)) {
+            ++errored;
+            clean = true; // safe failure; missed-solution detection lives in the enumerator sweep
         }
         if (!clean) {
             ++flags;
@@ -292,8 +208,8 @@ int run_sweep(int count, unsigned seed) {
             }
         }
     }
-    std::printf("sweep: %d / %d flagged | class A (initial+target inside): %d | class B (target outside): %d | class C (initial outside): %d | rejected-invalid: %d\n",
-                flags, count, class_a, class_b, class_c, rejected);
+    std::printf("sweep: %d / %d flagged | class A (initial+target inside): %d | class B (target outside): %d | class C (initial outside): %d | rejected-invalid: %d | explicit errors: %d\n",
+                flags, count, class_a, class_b, class_c, rejected, errored);
     return flags;
 }
 

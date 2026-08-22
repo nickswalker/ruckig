@@ -74,6 +74,8 @@ if(BUILD_TESTS)
 
   add_executable(validation-oracle test/validation_oracle.cpp)
   target_link_libraries(validation-oracle PRIVATE test-dependencies)
+  add_executable(reference-enumerator test/reference_enumerator.cpp)
+  target_link_libraries(reference-enumerator PRIVATE test-dependencies)
   if(NOT MSVC)
     include(CTest)
     find_program(MEMORYCHECK_COMMAND valgrind)
