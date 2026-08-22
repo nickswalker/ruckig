@@ -57,7 +57,7 @@ public:
 
     // For third-order velocity interface
     template<ControlSigns control_signs, ReachedLimits limits>
-    bool check_for_velocity(double jf, double aMax, double aMin) {
+    bool check_for_velocity(double jf, double aMax, double aMin, double vMax, double vMin) {
         if (t[0] < 0) {
             return false;
         }
@@ -100,7 +100,37 @@ public:
         const double aUppLim = (direction == Profile::Direction::UP ? aMax : aMin) + a_eps;
         const double aLowLim = (direction == Profile::Direction::UP ? aMin : aMax) - a_eps;
 
-        // Velocity limit can be broken in the beginning if both initial velocity and acceleration are too high
+        // Velocity limits are checked with entry-latching semantics: an
+        // initial state outside the limit box is what the brake trajectory
+        // exists for, so exceedances count only after the profile has
+        // entered the box. Interior extrema of velocity sit exactly where
+        // the acceleration crosses zero inside a constant-jerk phase.
+        bool entered = (v[0] <= vMax + v_eps) && (v[0] >= vMin - v_eps)
+            && (a[0] <= aUppLim) && (a[0] >= aLowLim);
+
+        for (size_t i = 0; i < 7; ++i) {
+            if (t[i] > 0.0 && j[i] != 0.0 && a[i] * (a[i] + t[i] * j[i]) < 0.0) {
+                const double tz = -a[i] / j[i];
+                if (tz > 0.0 && tz < t[i]) {
+                    const double vz = v[i] + tz * (a[i] + tz * j[i] / 2);
+                    if (!entered && vz <= vMax + v_eps && vz >= vMin - v_eps) {
+                        entered = true;
+                    }
+                    if (entered && (vz > vMax + v_eps || vz < vMin - v_eps)) {
+                        return false;
+                    }
+                }
+            }
+
+            if (!entered && v[i+1] <= vMax + v_eps && v[i+1] >= vMin - v_eps
+                && a[i+1] <= aUppLim && a[i+1] >= aLowLim) {
+                entered = true;
+            }
+            if (entered && (v[i+1] > vMax + v_eps || v[i+1] < vMin - v_eps)) {
+                return false;
+            }
+        }
+
         // std::cout << std::setprecision(15) << "target: " << std::abs(p.back() - pf) << " " << std::abs(v.back() - vf) << " " << std::abs(a.back() - af) << " T: " << t_sum.back() << " " << to_string() << std::endl;
         return std::abs(v.back() - vf) < v_precision && std::abs(a.back() - af) < a_precision
             && a[1] >= aLowLim && a[3] >= aLowLim && a[5] >= aLowLim
@@ -108,14 +138,14 @@ public:
     }
 
     template<ControlSigns control_signs, ReachedLimits limits>
-    inline bool check_for_velocity_with_timing(double, double jf, double aMax, double aMin) {
+    inline bool check_for_velocity_with_timing(double, double jf, double aMax, double aMin, double vMax, double vMin) {
         // Time doesn't need to be checked as every profile has a: tf - ... equation
-        return check_for_velocity<control_signs, limits>(jf, aMax, aMin); // && (std::abs(t_sum.back() - tf) < t_precision);
+        return check_for_velocity<control_signs, limits>(jf, aMax, aMin, vMax, vMin); // && (std::abs(t_sum.back() - tf) < t_precision);
     }
 
     template<ControlSigns control_signs, ReachedLimits limits>
-    inline bool check_for_velocity_with_timing(double tf, double jf, double aMax, double aMin, double jMax) {
-        return (std::abs(jf) < std::abs(jMax) + j_eps) && check_for_velocity_with_timing<control_signs, limits>(tf, jf, aMax, aMin);
+    inline bool check_for_velocity_with_timing(double tf, double jf, double aMax, double aMin, double jMax, double vMax, double vMin) {
+        return (std::abs(jf) < std::abs(jMax) + j_eps) && check_for_velocity_with_timing<control_signs, limits>(tf, jf, aMax, aMin, vMax, vMin);
     }
 
     inline void set_boundary_for_velocity(double p0_new, double v0_new, double a0_new, double vf_new, double af_new) {

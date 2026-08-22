@@ -44,6 +44,7 @@ class InputParameter {
     void initialize() {
         for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
             current_velocity[dof] = 0.0;
+            max_velocity[dof] = std::numeric_limits<double>::infinity();
             current_acceleration[dof] = 0.0;
             target_velocity[dof] = 0.0;
             target_acceleration[dof] = 0.0;
@@ -328,6 +329,51 @@ public:
                     if (af > 0 && jMax > 0 && v_at_a_zero(vf, af, -jMax) < vMin) {
                         if constexpr (throw_validation_error) {
                             throw RuckigError("DoF " + std::to_string(dof) + " will inevitably have reached a velocity " + std::to_string(v_at_a_zero(vf, af, -jMax)) + " from the target kinematic state that will undercut its minimum velocity limit " + std::to_string(vMin) + ".");
+                        }
+                        return false;
+                    }
+                }
+            } else if (control_interface_ == ControlInterface::Velocity) {
+                const double vMax = max_velocity[dof];
+                if (std::isnan(vMax) || vMax < 0.0) {
+                    if constexpr (throw_validation_error) {
+                        throw RuckigError("maximum velocity limit " + std::to_string(vMax) + " of DoF " + std::to_string(dof) + " should be larger than or equal to zero.");
+                    }
+                    return false;
+                }
+
+                const double vMin = min_velocity ? min_velocity.value()[dof] : -max_velocity[dof];
+                if (std::isnan(vMin) || vMin > 0.0) {
+                    if constexpr (throw_validation_error) {
+                        throw RuckigError("minimum velocity limit " + std::to_string(vMin) + " of DoF " + std::to_string(dof) + " should be smaller than or equal to zero.");
+                    }
+                    return false;
+                }
+
+                if (check_current_state_within_limits) {
+                    if (v0 > vMax) {
+                        if constexpr (throw_validation_error) {
+                            throw RuckigError("current velocity " + std::to_string(v0) + " of DoF " + std::to_string(dof) + " exceeds its maximum velocity limit " + std::to_string(vMax) + ".");
+                        }
+                        return false;
+                    }
+                    if (v0 < vMin) {
+                        if constexpr (throw_validation_error) {
+                            throw RuckigError("current velocity " + std::to_string(v0) + " of DoF " + std::to_string(dof) + " undercuts its minimum velocity limit " + std::to_string(vMin) + ".");
+                        }
+                        return false;
+                    }
+                }
+                if (check_target_state_within_limits) {
+                    if (vf > vMax) {
+                        if constexpr (throw_validation_error) {
+                            throw RuckigError("target velocity " + std::to_string(vf) + " of DoF " + std::to_string(dof) + " exceeds its maximum velocity limit " + std::to_string(vMax) + ".");
+                        }
+                        return false;
+                    }
+                    if (vf < vMin) {
+                        if constexpr (throw_validation_error) {
+                            throw RuckigError("target velocity " + std::to_string(vf) + " of DoF " + std::to_string(dof) + " undercuts its minimum velocity limit " + std::to_string(vMin) + ".");
                         }
                         return false;
                     }

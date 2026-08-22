@@ -12,6 +12,7 @@ class VelocityThirdOrderStep1 {
     using ControlSigns = Profile::ControlSigns;
 
     const double a0, af;
+    const double _vMax, _vMin;
     const double _aMax, _aMin, _jMax;
 
     // Pre-calculated expressions
@@ -37,7 +38,7 @@ class VelocityThirdOrderStep1 {
     }
 
 public:
-    explicit VelocityThirdOrderStep1(double v0, double a0, double vf, double af, double aMax, double aMin, double jMax);
+    explicit VelocityThirdOrderStep1(double v0, double a0, double vf, double af, double vMax, double vMin, double aMax, double aMin, double jMax);
 
     bool get_profile(const Profile& input, Block& block);
 };
@@ -49,7 +50,7 @@ class VelocityThirdOrderStep2 {
     using ControlSigns = Profile::ControlSigns;
 
     const double a0, tf, af;
-    const double _aMax, _aMin, _jMax;
+    const double _vMax, _vMin, _aMax, _aMin, _jMax;
 
     // Pre-calculated expressions
     double vd, ad;
@@ -62,7 +63,7 @@ class VelocityThirdOrderStep2 {
     }
 
 public:
-    explicit VelocityThirdOrderStep2(double tf, double v0, double a0, double vf, double af, double aMax, double aMin, double jMax);
+    explicit VelocityThirdOrderStep2(double tf, double v0, double a0, double vf, double af, double vMax, double vMin, double aMax, double aMin, double jMax);
 
     bool get_profile(Profile& profile);
 };

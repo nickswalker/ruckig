@@ -6,7 +6,7 @@
 
 namespace ruckig {
 
-VelocityThirdOrderStep2::VelocityThirdOrderStep2(double tf, double v0, double a0, double vf, double af, double aMax, double aMin, double jMax): a0(a0), tf(tf), af(af), _aMax(aMax), _aMin(aMin), _jMax(jMax) {
+VelocityThirdOrderStep2::VelocityThirdOrderStep2(double tf, double v0, double a0, double vf, double af, double vMax, double vMin, double aMax, double aMin, double jMax): a0(a0), tf(tf), af(af), _vMax(vMax), _vMin(vMin), _aMax(aMax), _aMin(aMin), _jMax(jMax) {
     vd = vf - v0;
     ad = af - a0;
 }
@@ -24,7 +24,7 @@ bool VelocityThirdOrderStep2::time_acc0(Profile& profile, double aMax, double aM
         profile.t[5] = 0;
         profile.t[6] = 0;
 
-        if (profile.check_for_velocity_with_timing<ControlSigns::UDDU, ReachedLimits::ACC0>(tf, jMax, aMax, aMin)) {
+        if (profile.check_for_velocity_with_timing<ControlSigns::UDDU, ReachedLimits::ACC0>(tf, jMax, aMax, aMin, _vMax, _vMin)) {
             profile.pf = profile.p.back();
             return true;
         }
@@ -42,7 +42,7 @@ bool VelocityThirdOrderStep2::time_acc0(Profile& profile, double aMax, double aM
         profile.t[5] = 0;
         profile.t[6] = tf - (profile.t[0] + profile.t[1]);
 
-        if (profile.check_for_velocity_with_timing<ControlSigns::UDDU, ReachedLimits::ACC0>(tf, jMax, aMax, aMin)) {
+        if (profile.check_for_velocity_with_timing<ControlSigns::UDDU, ReachedLimits::ACC0>(tf, jMax, aMax, aMin, _vMax, _vMin)) {
             profile.pf = profile.p.back();
             return true;
         }
@@ -58,7 +58,7 @@ bool VelocityThirdOrderStep2::time_acc0(Profile& profile, double aMax, double aM
         profile.t[5] = 0;
         profile.t[6] = ad/jMax;
 
-        if (profile.check_for_velocity_with_timing<ControlSigns::UDDU, ReachedLimits::ACC0>(tf, jMax, aMax, aMin)) {
+        if (profile.check_for_velocity_with_timing<ControlSigns::UDDU, ReachedLimits::ACC0>(tf, jMax, aMax, aMin, _vMax, _vMin)) {
             profile.pf = profile.p.back();
             return true;
         }
@@ -77,7 +77,7 @@ bool VelocityThirdOrderStep2::time_none(Profile& profile, double aMax, double aM
         profile.t[5] = 0;
         profile.t[6] = 0;
 
-        if (profile.check_for_velocity_with_timing<ControlSigns::UDDU, ReachedLimits::NONE>(tf, jMax, aMax, aMin)) {
+        if (profile.check_for_velocity_with_timing<ControlSigns::UDDU, ReachedLimits::NONE>(tf, jMax, aMax, aMin, _vMax, _vMin)) {
             profile.pf = profile.p.back();
             return true;
         }
@@ -97,7 +97,7 @@ bool VelocityThirdOrderStep2::time_none(Profile& profile, double aMax, double aM
 
         const double jf = ad*ad/h1;
 
-        if (std::abs(jf) < std::abs(jMax) + 1e-12 && profile.check_for_velocity_with_timing<ControlSigns::UDDU, ReachedLimits::NONE>(tf, jf, aMax, aMin)) {
+        if (std::abs(jf) < std::abs(jMax) + 1e-12 && profile.check_for_velocity_with_timing<ControlSigns::UDDU, ReachedLimits::NONE>(tf, jf, aMax, aMin, _vMax, _vMin)) {
             profile.pf = profile.p.back();
             return true;
         }

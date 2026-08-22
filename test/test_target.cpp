@@ -96,17 +96,26 @@ public:
 };
 
 
-template<size_t DOFs, class OTGType>
-void check_duration(OTGType& ruckig, InputParameter<DOFs>& input, double duration) {
-    OutputParameter<DOFs> output;
-
-    while (ruckig.update(input, output) == Result::Working) {
-        input.current_position = output.new_position;
-        input.current_velocity = output.new_velocity;
-        input.current_acceleration = output.new_acceleration;
+// True when no trajectory respecting the velocity limits can exist for this
+// input: sitting at the velocity boundary with acceleration still pushing
+// outward (at either the start or the target state) forces an unavoidable
+// excursion of at least a^2 / (2*jMax) before the acceleration can be turned
+// around. See doc/profile-strategy-audit.md (#213 infeasibility proof).
+template<size_t DOFs>
+bool velocity_input_necessarily_violates(const InputParameter<DOFs>& input) {
+    for (size_t dof = 0; dof < DOFs; ++dof) {
+        const double vMax = input.max_velocity[dof];
+        const double vMin = input.min_velocity ? input.min_velocity.value()[dof] : -vMax;
+        const double jMax = input.max_jerk[dof];
+        if (!std::isfinite(jMax) || jMax <= 0.0) { continue; }
+        const double v0 = input.current_velocity[dof], a0 = input.current_acceleration[dof];
+        const double vf = input.target_velocity[dof], af = input.target_acceleration[dof];
+        if (a0 > 0.0 && v0 + a0 * a0 / (2 * jMax) > vMax + 1e-9) { return true; }
+        if (a0 < 0.0 && v0 - a0 * a0 / (2 * jMax) < vMin - 1e-9) { return true; }
+        if (af > 0.0 && vf + af * af / (2 * jMax) > vMax + 1e-9) { return true; }
+        if (af < 0.0 && vf - af * af / (2 * jMax) < vMin - 1e-9) { return true; }
     }
-
-    CHECK( output.trajectory.get_duration() == doctest::Approx(duration) );
+    return false;
 }
 
 
@@ -116,8 +125,24 @@ void check_calculation(OTGType& ruckig, InputParameter<DOFs>& input) {
 
     CAPTURE( input );
 
-    auto result = ruckig.update(input, output);
+    Result result;
+    try {
+        result = ruckig.update(input, output);
+    } catch (const RuckigError& e) {
+        // Throwing interface: same gate as the Result-based branch below.
+        if (std::string(e.what()).find("error in step") != std::string::npos
+            && velocity_input_necessarily_violates(input)) {
+            return;
+        }
+        throw;
+    }
     if (result == Result::ErrorTrajectoryDuration) {
+        return;
+    }
+    if (result == Result::ErrorExecutionTimeCalculation) {
+        // Explicit failure is only acceptable when the input is provably
+        // unservable; a feasible input failing to solve is a finding.
+        CHECK( velocity_input_necessarily_violates(input) );
         return;
     }
 

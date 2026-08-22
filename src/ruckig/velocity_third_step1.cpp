@@ -4,7 +4,7 @@
 
 namespace ruckig {
 
-VelocityThirdOrderStep1::VelocityThirdOrderStep1(double v0, double a0, double vf, double af, double aMax, double aMin, double jMax): a0(a0), af(af), _aMax(aMax), _aMin(aMin), _jMax(jMax) {
+VelocityThirdOrderStep1::VelocityThirdOrderStep1(double v0, double a0, double vf, double af, double vMax, double vMin, double aMax, double aMin, double jMax): a0(a0), af(af), _vMax(vMax), _vMin(vMin), _aMax(aMax), _aMin(aMin), _jMax(jMax) {
     vd = vf - v0;
 }
 
@@ -17,7 +17,7 @@ void VelocityThirdOrderStep1::time_acc0(ProfileIter& profile, double aMax, doubl
     profile->t[5] = 0;
     profile->t[6] = 0;
 
-    if (profile->check_for_velocity<ControlSigns::UDDU, ReachedLimits::ACC0>(jMax, aMax, aMin)) {
+    if (profile->check_for_velocity<ControlSigns::UDDU, ReachedLimits::ACC0>(jMax, aMax, aMin, _vMax, _vMin)) {
         add_profile(profile);
     }
 }
@@ -37,7 +37,7 @@ void VelocityThirdOrderStep1::time_none(ProfileIter& profile, double aMax, doubl
             profile->t[5] = 0;
             profile->t[6] = 0;
 
-            if (profile->check_for_velocity<ControlSigns::UDDU, ReachedLimits::NONE>(jMax, aMax, aMin)) {
+            if (profile->check_for_velocity<ControlSigns::UDDU, ReachedLimits::NONE>(jMax, aMax, aMin, _vMax, _vMin)) {
                 add_profile(profile);
                 if (return_after_found) {
                     return;
@@ -55,7 +55,7 @@ void VelocityThirdOrderStep1::time_none(ProfileIter& profile, double aMax, doubl
             profile->t[5] = 0;
             profile->t[6] = 0;
 
-            if (profile->check_for_velocity<ControlSigns::UDDU, ReachedLimits::NONE>(jMax, aMax, aMin)) {
+            if (profile->check_for_velocity<ControlSigns::UDDU, ReachedLimits::NONE>(jMax, aMax, aMin, _vMax, _vMin)) {
                 add_profile(profile);
             }
         }
@@ -77,12 +77,12 @@ bool VelocityThirdOrderStep1::time_all_single_step(Profile* profile, double aMax
 
     if (std::abs(a0) > DBL_EPSILON) {
         profile->t[3] = vd / a0;
-        if (profile->check_for_velocity<ControlSigns::UDDU, ReachedLimits::NONE>(0.0, aMax, aMin)) {
+        if (profile->check_for_velocity<ControlSigns::UDDU, ReachedLimits::NONE>(0.0, aMax, aMin, _vMax, _vMin)) {
             return true;
         }
 
     } else if (std::abs(vd) < DBL_EPSILON) {
-        if (profile->check_for_velocity<ControlSigns::UDDU, ReachedLimits::NONE>(0.0, aMax, aMin)) {
+        if (profile->check_for_velocity<ControlSigns::UDDU, ReachedLimits::NONE>(0.0, aMax, aMin, _vMax, _vMin)) {
             return true;
         }
     }
