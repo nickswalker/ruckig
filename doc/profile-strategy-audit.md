@@ -99,6 +99,32 @@ Root causes, in fix order:
    position interface's table above; newer upstream versions rewrote this area
    and are the natural reference.
 
+## Fix attempts recorded (do not re-derive blindly)
+
+- **Velocity-limit validation in `check_for_velocity`** (thread `vMax/vMin`
+  through the search, test boundaries and interior extrema): implemented and
+  works -- #213's input then returns an explicit error instead of a
+  limit-violating trajectory. It cannot land alone: two velocity test inputs
+  that previously "solved" (with violating profiles) start throwing.
+- **Two-segment down-first bisection strategy**: implemented; found nothing
+  for #213 -- correct behavior, because reaching `(vf, af) = (4, -3)` from
+  `(5, -1)` under symmetric jerk bounds requires the acceleration to swing
+  *past* its lower bound and come back, which needs at least four segments.
+- **Three- and four-segment alternating-sign strategies with closed-form
+  per-grid-point solving**: implemented with affine feasibility intervals and
+  quadratic root fitting; found zero admissible roots for #213. Either the
+  feasibility-interval assembly or the residual sign convention still carries
+  a defect, or the grid misses narrow feasible bands. The working reference is
+  brute force: a valid ~6.4 s four-segment hand construction exists for #213
+  (`j = -3` for 1 s to `a = -4`, then `+3` until `v` returns to 4 through an
+  acceleration overshoot to +4, then hold and land), which any correct family
+  extension must be able to reproduce.
+
+The durable conclusion stands: this needs the velocity Step 1 family table
+brought to parity with the position interface (newer upstream versions did
+exactly that rewrite), plus the validation layer above landed together with
+it.
+
 ## Tooling
 
 `test/validation_oracle.cpp` (binary `validation-oracle`) implements the
