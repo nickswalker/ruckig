@@ -1,0 +1,77 @@
+# Profile strategy audit
+
+Systematic enumeration of which profile shapes Ruckig's Step 1 searches can
+produce and which acceptance conditions `Profile::check` verifies, per control
+interface. The purpose is to make search-space holes visible as missing table
+cells instead of as surprise inputs that throw, return limit-violating
+trajectories, or return needlessly slow profiles.
+
+Reference issue: [#213](https://github.com/pantor/ruckig/issues/213).
+
+## Third-order position interface (`PositionThirdOrderStep1`)
+
+Search sweeps (both direction parameterizations each):
+
+| Strategy | Families emitted |
+|---|---|
+| `time_all_vel` | `ACC0_ACC1_VEL`, `ACC1_VEL`, `ACC0_VEL`, `VEL` |
+| `time_acc0_acc1` | `ACC0_ACC1` (two solutions) |
+| `time_all_none_acc0_acc1` | `NONE`, `ACC0`, `ACC1` (per-root candidates) |
+| two-step fallbacks (`time_none/acc0/vel/acc1_vel_two_step`) | single-ramp repairs when no full profile was found |
+| `time_all_single_step` | zero-limits special case |
+
+Coverage: all eight `ReachedLimits` families are attempted; candidates are
+built and accepted per root, both direction parameterizations are searched.
+Gaps: none known in family coverage; see validation gaps below.
+
+## Third-order velocity interface (`VelocityThirdOrderStep1`)
+
+| Strategy | Families emitted |
+|---|---|
+| `time_none` | `NONE` (two closed-form solutions) |
+| `time_acc0` | `ACC0` |
+| `time_all_single_step` | zero-limits special case |
+
+Missing relative to the position interface:
+
+| Missing family / mechanism | Consequence |
+|---|---|
+| `ACC1`, `ACC0_ACC1`, `VEL`, `ACC0_VEL`, `ACC1_VEL` | inputs whose time-optimal profile holds an acceleration plateau on the target side, or cruises at the velocity limit, get no candidate of that shape |
+| `UDUD` sign class | every candidate is built as `UDDU`; profiles that must start by *decreasing* acceleration while saturated at the velocity limit cannot be expressed |
+| fallback strategies | inputs that need a repair shape throw instead of solving |
+
+This is the root cause of #213: with `v0 = vMax`, `a0 < 0`, the searched
+families produce exactly one acceptable candidate -- a `UDDU` `NONE` profile
+whose first jerk-up phase pushes velocity past `vMax` mid-phase -- and the
+validator (below) never tests for that, so the limit-violating profile is
+returned as the answer.
+
+## Acceptance conditions (`Profile::check*`)
+
+| Check | position `check<>` | velocity `check_for_velocity` |
+|---|---|---|
+| phase times non-negative (with snapping) | yes | yes |
+| total time bound | yes | yes |
+| required plateau phases present | yes (per `ReachedLimits`) | partial (`ACC0` only) |
+| acceleration within limits | boundaries `a[1],a[3],a[5]` (monotone within jerk phases ⇒ sufficient) | boundaries `a[1],a[3],a[5]` (same argument) |
+| velocity within limits | boundary values `v[3..6]` **plus interior extremum test for `i > 1`** | **not tested anywhere** |
+| target state reached | yes | yes |
+
+Two structural validation gaps follow:
+
+1. `check_for_velocity` never compares any velocity against `vMax`/`vMin`.
+   Compliance is implicit: it holds only if the search happens to emit shapes
+   that respect the limit. Any input that steers the search outside that
+   assumption produces a silently limit-violating trajectory (#213).
+2. The position interface's interior-extremum test skips `i <= 1`, so an early
+   -phase velocity excursion (phase 0 or 1) passes `check<>` as well; the same
+   blind spot exists for the first jerk phase of velocity-interface profiles.
+
+## Tooling
+
+`test/validation_oracle.cpp` (binary `validation-oracle`) implements the
+independent validator implied by the right-hand column above: analytic
+integration of the returned profile over every phase, including interior
+extrema of *every* phase, asserting limits and target state with tolerances
+decoupled from the solver's own. It flags the #213 input today; findings from
+fixes turn its cases green one by one.
