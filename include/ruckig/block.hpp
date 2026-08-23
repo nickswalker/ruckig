@@ -68,7 +68,7 @@ public:
     }
 
     Profile p_min; // Save min profile so that it doesn't need to be recalculated in Step2
-    double t_min; // [s]
+    double t_min {0.0}; // [s]
 
     // Blocked intervals are derived from one search's candidate landscape.
     // When a later family lowers t_min below that landscape (velocity

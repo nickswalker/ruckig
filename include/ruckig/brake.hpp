@@ -21,7 +21,7 @@ public:
     double duration {0.0};
 
     //! Profile information for a two-step profile
-    std::array<double, 2> t, j, a, v, p;
+    std::array<double, 2> t {}, j {}, a {}, v {}, p {};
 
     //! Calculate brake trajectory for third-order position interface
     void get_position_brake_trajectory(double v0, double a0, double vMax, double vMin, double aMax, double aMin, double jMax);

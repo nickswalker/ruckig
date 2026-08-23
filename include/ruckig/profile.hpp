@@ -44,18 +44,21 @@ class Profile {
     constexpr static double t_max {1e12};
 
 public:
-    std::array<double, 7> t, t_sum, j;
-    std::array<double, 8> a, v, p;
+    // Value-initialized so that partially-populated profiles (e.g. for
+    // disabled DoFs whose Step 1 never ran) never propagate indeterminate
+    // values into branches or output states.
+    std::array<double, 7> t {}, t_sum {}, j {};
+    std::array<double, 8> a {}, v {}, p {};
 
     //! Brake sub-profiles
     BrakeProfile brake, accel;
 
     //! Target (final) kinematic state
-    double pf, vf, af;
+    double pf {0.0}, vf {0.0}, af {0.0};
 
-    enum class ReachedLimits { ACC0_ACC1_VEL, VEL, ACC0, ACC1, ACC0_ACC1, ACC0_VEL, ACC1_VEL, NONE } limits;
-    enum class Direction { UP, DOWN } direction;
-    enum class ControlSigns { UDDU, UDUD } control_signs;
+    enum class ReachedLimits { ACC0_ACC1_VEL, VEL, ACC0, ACC1, ACC0_ACC1, ACC0_VEL, ACC1_VEL, NONE } limits {ReachedLimits::NONE};
+    enum class Direction { UP, DOWN } direction {Direction::UP};
+    enum class ControlSigns { UDDU, UDUD } control_signs {ControlSigns::UDDU};
 
 
     // For third-order velocity interface
