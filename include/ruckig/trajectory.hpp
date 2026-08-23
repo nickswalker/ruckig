@@ -59,7 +59,6 @@ class Trajectory {
     template<typename Func>
     void state_to_integrate_from(double time, size_t& new_section, Func&& set_integrate) const {
         if (time >= duration) {
-            // Keep constant acceleration
             new_section = profiles.size();
             const auto& profiles_dof = profiles.back();
             for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
@@ -267,13 +266,12 @@ public:
 
     //! Get the durations when the intermediate waypoints are reached
     Container<double> get_intermediate_durations() const {
-        // Exclude the final target arrival time -- only return
+        // Exclude the final target arrival time — only return
         // the times at which intermediate waypoints are reached.
         if (cumulative_times.size() <= 1) {
             return {};
         }
-        cumulative_times.pop_back();
-        return cumulative_times;
+        return Container<double>(cumulative_times.begin(), cumulative_times.end() - 1);
     }
 
     //! Get the minimum duration of each independent DoF
@@ -316,6 +314,56 @@ public:
             }
         }
         return std::nullopt;
+    }
+    //! Rescale a solution computed in a normalized unit box back to
+    //! physical units: positions by length_scale, times by time_scale, and
+    //! the derivative orders consistently (v = p*L/T, a = p*L/T^2, j = p*L/T^3).
+    void rescale(double length_scale, double time_scale) {
+        const double inv_t = 1.0 / time_scale;
+        const double s_p = length_scale;
+        const double s_v = s_p * inv_t;
+        const double s_a = s_v * inv_t;
+        const double s_j = s_a * inv_t;
+
+        duration *= time_scale;
+        for (auto& ct : cumulative_times) {
+            ct *= time_scale;
+        }
+        for (size_t dof = 0; dof < independent_min_durations.size(); ++dof) {
+            independent_min_durations[dof] *= time_scale;
+        }
+
+        auto rescale_brake_profile = [&](BrakeProfile& bp) {
+            bp.duration *= time_scale;
+            for (size_t i = 0; i < 2; ++i) {
+                bp.t[i] *= time_scale;
+                bp.p[i] *= s_p;
+                bp.v[i] *= s_v;
+                bp.a[i] *= s_a;
+                bp.j[i] *= s_j;
+            }
+        };
+
+        for (size_t section = 0; section < profiles.size(); ++section) {
+            for (size_t dof = 0; dof < profiles[section].size(); ++dof) {
+                Profile& p = profiles[section][dof];
+                rescale_brake_profile(p.brake);
+                rescale_brake_profile(p.accel);
+                for (size_t i = 0; i < 7; ++i) {
+                    p.t[i] *= time_scale;
+                    p.t_sum[i] *= time_scale;
+                    p.j[i] *= s_j;
+                }
+                for (size_t i = 0; i < 8; ++i) {
+                    p.p[i] *= s_p;
+                    p.v[i] *= s_v;
+                    p.a[i] *= s_a;
+                }
+                p.pf *= s_p;
+                p.vf *= s_v;
+                p.af *= s_a;
+            }
+        }
     }
 };
 
