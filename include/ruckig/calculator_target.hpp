@@ -264,6 +264,28 @@ public:
                 continue;
             }
 
+            // The evaluator's own polynomial noise can place a sampled state
+            // a few ULP outside the box it was generated in (e.g. v = vmax +
+            // 2e-15 on a cruise plateau). Treat such dust as being on the
+            // bound -- the profile checkers tolerate the same slack -- so
+            // replanning from the solver's own output never trips the solver.
+            double cur_v = inp.current_velocity[dof];
+            double cur_a = inp.current_acceleration[dof];
+            {
+                const double dust_v = 1e-9 * std::max(1.0, std::abs(inp.max_velocity[dof]));
+                const double dust_a = 1e-9 * std::max(1.0, std::abs(inp.max_acceleration[dof]));
+                if (cur_v > inp.max_velocity[dof] && cur_v - inp.max_velocity[dof] <= dust_v) {
+                    cur_v = inp.max_velocity[dof];
+                } else if (cur_v < inp_min_velocity[dof] && inp_min_velocity[dof] - cur_v <= dust_v) {
+                    cur_v = inp_min_velocity[dof];
+                }
+                if (cur_a > inp.max_acceleration[dof] && cur_a - inp.max_acceleration[dof] <= dust_a) {
+                    cur_a = inp.max_acceleration[dof];
+                } else if (cur_a < inp_min_acceleration[dof] && inp_min_acceleration[dof] - cur_a <= dust_a) {
+                    cur_a = inp_min_acceleration[dof];
+                }
+            }
+
             // Calculate brake (if input exceeds or will exceed limits)
             switch (inp_per_dof_control_interface[dof]) {
                 case ControlInterface::Position: {
@@ -297,6 +319,10 @@ public:
                 // p.accel.finalize_second_order(p.pf, p.vf, p.af);
             }
 
+            // Fresh block per solve: stale intervals or bounds from a
+            // previous calculation on this instance must not leak into the
+            // synchronization decision of the next one.
+            blocks[dof] = Block {};
             bool found_profile {false};
             switch (inp_per_dof_control_interface[dof]) {
                 case ControlInterface::Position: {
