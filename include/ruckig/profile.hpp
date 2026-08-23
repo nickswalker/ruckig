@@ -531,6 +531,11 @@ public:
                 check_position_extremum((-a - D_sqrt) / j, t_sum, t, p, v, a, j, ext);
                 check_position_extremum((-a + D_sqrt) / j, t_sum, t, p, v, a, j, ext);
             }
+        } else if (a != 0) {
+            // Constant-acceleration phase: the linear velocity ramp crosses
+            // zero at -v/a -- exactly the interior position extremum that
+            // the j != 0 branch searches for in the general case.
+            check_position_extremum(-v / a, t_sum, t, p, v, a, j, ext);
         }
     }
 
