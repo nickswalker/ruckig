@@ -164,6 +164,22 @@ refinement if loop users ask: distinguish brake-domain refusals from
 internal failures (descent-bound certificate is already computed) instead of
 returning the same generic ErrorExecutionTimeCalculation for both.
 
+Multi-DoF synchronization (2026-08-22): a dedicated sweep
+(`reference-enumerator --sweep-sync N SEED DOFS`, 2 and 3 DoF, Position and
+Velocity, Time sync) validates three independent properties: per-DoF
+Step-2 profiles against their own limits/targets at the shared t_sync
+(exact validation over brake + main legs), duration consistency, and
+minimality of t_sync via fixed-tf Gauss-Newton feasibility witnesses when
+it exceeds the largest per-DoF minimum duration. Results across ~9k inputs:
+**zero limit violations in the plannable domain, zero over-blocking**
+(after scoping blocked intervals to their legacy landscape -- extended
+families serve durations below it through Step 2), and every error fully
+attributed: brake-domain states, one-DoF-infeasible inputs, or empty
+intersection of per-DoF feasible-duration sets (per-DoF solvability does
+not imply synchronized solvability). Multi-DoF sync is closed under this
+harness; remaining depth (Phase synchronization mode, discrete duration
+interactions) is future work.
+
 Why four segments suffice in-box (PMP structure argument): pre-entry,
 jerk is the only hard input constraint, so optimal arcs are bang-bang in
 jerk; singular arcs (accel plateaus, velocity cruises/grazes) occur only at

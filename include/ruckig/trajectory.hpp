@@ -140,6 +140,7 @@ class Trajectory {
 public:
     size_t degrees_of_freedom;
 
+
     //! Read access to the first section's per-DoF profiles (test tooling).
     const auto& get_first_profiles() const {
         return profiles[0];

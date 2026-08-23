@@ -70,6 +70,14 @@ public:
     Profile p_min; // Save min profile so that it doesn't need to be recalculated in Step2
     double t_min; // [s]
 
+    // Blocked intervals are derived from one search's candidate landscape.
+    // When a later family lowers t_min below that landscape (velocity
+    // interface's extended families), the intervals' "no solution here"
+    // claims no longer hold below the legacy minimum -- the new families
+    // serve durations there through Step 2. Sync therefore ignores the
+    // intervals below this bound. Lowest() keeps them fully valid.
+    double intervals_lower_bound {std::numeric_limits<double>::lowest()};
+
     // Max. 2 intervals can be blocked: called a and b with corresponding profiles, order does not matter
     std::optional<Interval> a, b;
 
@@ -133,7 +141,13 @@ public:
     }
 
     inline bool is_blocked(double t) const {
-        return (t < t_min) || (a && a->left < t && t < a->right) || (b && b->left < t && t < b->right);
+        if (t < t_min) {
+            return true;
+        }
+        if (t < intervals_lower_bound) {
+            return false; // Region served by the families that lowered t_min
+        }
+        return (a && a->left < t && t < a->right) || (b && b->left < t && t < b->right);
     }
 
     const Profile& get_profile(double t) const {

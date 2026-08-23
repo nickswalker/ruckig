@@ -1467,10 +1467,509 @@ static int run_position_second_ref_sweep(int count, unsigned seed) {
 }
 
 
+// ---------------------------------------------------------------------------
+// Multi-DoF synchronization sweep.
+//
+// Validates what nothing else does independently: (a) every DoF's
+// Step-2-reconstructed profile satisfies its own limits and reaches its own
+// target at the shared t_sync (exact validation over brake leg + main
+// phases, entry latching); (b) duration consistency across DoFs; (c)
+// minimality of t_sync -- when it exceeds the largest per-DoF minimum
+// duration, a Gauss-Newton feasibility witness at fixed tf checks whether a
+// smaller common time exists that the block intervals may have skipped.
+// In-box inputs only: brake-domain composition is out of contract by
+// decision.
+
+// Physically-doomed state: even the fastest possible acceleration reduction
+// forces a velocity excursion beyond the box (descent bound a^2 / (2*j)).
+static bool sync_state_doomed(double v, double a, double v_max, double j_max) {
+    if (a > 0.0 && v + a * a / (2 * j_max) > v_max + 1e-9) return true;
+    if (a < 0.0 && v - a * a / (2 * j_max) < -v_max - 1e-9) return true;
+    return false;
+}
+
+struct SyncProblem {
+    bool has_position;
+    double p0, v0, a0, pf, vf, af;
+    double v_max, a_max, j_max;
+};
+
+static bool sync_inside(const SyncProblem& sp, double v, double a) {
+    return v <= sp.v_max + oracle::kLimitSlack && v >= -sp.v_max - oracle::kLimitSlack
+        && a <= sp.a_max + oracle::kLimitSlack && a >= -sp.a_max - oracle::kLimitSlack;
+}
+
+// Walks brake leg + main profile with entry latching; appends violations.
+static void sync_validate_profile(const ruckig::Profile& prof, const SyncProblem& sp,
+                                  std::vector<Violation>& out) {
+    double p = sp.p0, v = sp.v0, a = sp.a0;
+    bool entered = sync_inside(sp, v, a);
+
+    const auto advance = [&](double dt, double jj) {
+        if (dt <= 0.0) return;
+        if (jj != 0.0 && a * (a + dt * jj) < 0.0 && entered) {
+            const double tz = -a / jj;
+            if (tz > 0.0 && tz < dt) {
+                const double vz = v + tz * (a + tz * jj / 2);
+                if (vz > sp.v_max + oracle::kLimitSlack || vz < -sp.v_max - oracle::kLimitSlack) {
+                    out.push_back({"sync: velocity limit at interior extremum", vz, sp.v_max});
+                }
+            }
+        }
+        if (sp.has_position) {
+            p += dt * (v + dt * (a / 2 + dt * jj / 6));
+        }
+        v += dt * (a + dt * jj / 2);
+        a += dt * jj;
+        if (!entered && sync_inside(sp, v, a)) entered = true;
+        if (entered) {
+            if (v > sp.v_max + oracle::kLimitSlack) out.push_back({"sync: velocity above max", v, sp.v_max});
+            if (v < -sp.v_max - oracle::kLimitSlack) out.push_back({"sync: velocity below min", v, sp.v_max});
+            if (a > sp.a_max + oracle::kLimitSlack) out.push_back({"sync: acceleration above max", a, sp.a_max});
+            if (a < -sp.a_max - oracle::kLimitSlack) out.push_back({"sync: acceleration below min", a, sp.a_max});
+        }
+    };
+
+    advance(prof.brake.t[0], prof.brake.j[0]);
+    advance(prof.brake.t[1], prof.brake.j[1]);
+    for (int i = 0; i < 7; ++i) {
+        advance(prof.t[i], prof.j[i]);
+    }
+
+    if (std::abs(v - prof.vf) > oracle::kTargetSlackRel * std::max(1.0, std::abs(sp.vf))) {
+        out.push_back({"sync: target velocity missed", v, prof.vf});
+    }
+    if (std::abs(a - prof.af) > oracle::kTargetSlackRel * std::max(1.0, std::abs(sp.af))) {
+        out.push_back({"sync: target acceleration missed", a, prof.af});
+    }
+    if (sp.has_position && std::abs(p - prof.pf) > oracle::kTargetSlackRel * std::max(1.0, std::abs(sp.pf))) {
+        out.push_back({"sync: target position missed", p, prof.pf});
+    }
+}
+
+// Feasibility witness at fixed tf: Gauss-Newton on
+//   [delta-a, delta-v, (delta-p), total - tf],
+// then an exact limits walk over the found durations. Both jerk-sign
+// classes are attempted.
+static bool sync_feasible_at_tf(const SyncProblem& sp, double tf,
+                                const double* seed_t, unsigned rng_seed) {
+    double class_jerks[2][7] = {
+        {sp.j_max, 0, -sp.j_max, 0, -sp.j_max, 0, sp.j_max},
+        {-sp.j_max, 0, sp.j_max, 0, sp.j_max, 0, -sp.j_max},
+    };
+    const int n_res = sp.has_position ? 4 : 3;
+    const auto resid = [&](const double tt[7], const double jr[7], double rr[]) {
+        double p = sp.p0, v = sp.v0, a = sp.a0, total = 0.0;
+        for (int i = 0; i < 7; ++i) {
+            const double dt = tt[i];
+            if (dt <= 0.0) continue;
+            const double jj = jr[i];
+            if (sp.has_position) {
+                p += dt * (v + dt * (a / 2 + dt * jj / 6));
+            }
+            v += dt * (a + dt * jj / 2);
+            a += dt * jj;
+            total += dt;
+        }
+        rr[0] = a - sp.af;
+        rr[1] = v - sp.vf;
+        int c = 2;
+        if (sp.has_position) rr[c++] = p - sp.pf;
+        rr[c] = total - tf;
+    };
+    const auto tol_of = [](double x) { return oracle::kTargetSlackRel * std::max(1.0, std::abs(x)); };
+    const double tol_time = 1e-4 * std::max(1.0, tf);
+    const double res_tol[4] = {tol_of(sp.af), tol_of(sp.vf),
+        sp.has_position ? tol_of(sp.pf) : tol_time, tol_time};
+    double w[4];
+    for (int i = 0; i < n_res; ++i) w[i] = 1.0 / res_tol[i];
+
+    std::mt19937 rng(rng_seed);
+    std::uniform_real_distribution<double> jitter(-0.03, 0.03);
+
+    for (int cls = 0; cls < 2; ++cls) {
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            double t[7];
+            if (attempt == 0 && seed_t != nullptr) {
+                const double total = std::accumulate(seed_t, seed_t + 7, 0.0);
+                const double scale = tf / std::max(1e-9, total);
+                for (int k = 0; k < 7; ++k) t[k] = std::max(0.0, seed_t[k] * scale);
+            } else {
+                for (int k = 0; k < 7; ++k) {
+                    t[k] = (class_jerks[cls][k] != 0.0)
+                        ? tf * std::max(0.02, 0.25 + (attempt - 1) * 0.12 + jitter(rng))
+                        : 0.0;
+                }
+            }
+
+            double r[4];
+            for (int it = 0; it < 60; ++it) {
+                resid(t, class_jerks[cls], r);
+                double wn = 0.0;
+                for (int i = 0; i < n_res; ++i) wn += (r[i] * w[i]) * (r[i] * w[i]);
+                if (wn < 1e-20) break;
+
+                double J[4][7];
+                for (int k = 0; k < 7; ++k) {
+                    const double h = 1e-6 * std::max(1.0, std::abs(t[k]));
+                    double tp[7];
+                    std::copy(t, t + 7, tp);
+                    tp[k] += h;
+                    double rp[4];
+                    resid(tp, class_jerks[cls], rp);
+                    for (int i = 0; i < n_res; ++i) J[i][k] = (rp[i] - r[i]) / h;
+                }
+
+                // Normal matrix + Gaussian elimination with partial pivoting.
+                // Augmented: normal matrix | rhs | identity -> 2*n_res+1 cols.
+                double A[4][9];
+                for (int i = 0; i < n_res; ++i) {
+                    for (int k = 0; k < n_res; ++k) {
+                        double s = (i == k) ? 1e-12 : 0.0;
+                        for (int m = 0; m < 7; ++m) s += J[i][m] * J[k][m];
+                        A[i][k] = s;
+                    }
+                    A[i][n_res] = r[i];
+                    for (int k = 0; k < n_res; ++k) A[i][n_res + 1 + k] = (i == k) ? 1.0 : 0.0;
+                }
+                bool ok = true;
+                for (int col = 0; col < n_res && ok; ++col) {
+                    int piv = col;
+                    for (int row = col + 1; row < n_res; ++row) {
+                        if (std::abs(A[row][col]) > std::abs(A[piv][col])) piv = row;
+                    }
+                    if (std::abs(A[piv][col]) < 1e-300) { ok = false; break; }
+                    if (piv != col) {
+                        for (int k = 0; k < 2 * n_res; ++k) std::swap(A[col][k], A[piv][k]);
+                    }
+                    const double inv = 1.0 / A[col][col];
+                    for (int k = 0; k < 2 * n_res; ++k) A[col][k] *= inv;
+                    for (int row = 0; row < n_res; ++row) {
+                        if (row == col) continue;
+                        const double fct = A[row][col];
+                        for (int k = 0; k < 2 * n_res; ++k) A[row][k] -= fct * A[col][k];
+                    }
+                }
+                if (!ok) break;
+
+                // d = -J^T Minv r via the inverse assembled in A[.., n_res+1..].
+                double Minv[4][4];
+                for (int i = 0; i < n_res; ++i) {
+                    for (int k = 0; k < n_res; ++k) Minv[i][k] = A[i][n_res + 1 + k];
+                }
+                double lam[4];
+                for (int i = 0; i < n_res; ++i) {
+                    lam[i] = 0.0;
+                    for (int k = 0; k < n_res; ++k) lam[i] += Minv[i][k] * r[k];
+                }
+
+                bool finite = true;
+                double t_new[7];
+                for (int k = 0; k < 7; ++k) {
+                    double d = 0.0;
+                    for (int i = 0; i < n_res; ++i) d -= J[i][k] * lam[i];
+                    t_new[k] = std::max(0.0, t[k] + d);
+                    if (!std::isfinite(t_new[k])) finite = false;
+                }
+                if (!finite) break;
+
+                double r_new[4];
+                resid(t_new, class_jerks[cls], r_new);
+
+                bool conv = true;
+                for (int i = 0; i < n_res; ++i) {
+                    if (std::abs(r_new[i]) > 0.3 * res_tol[i]) conv = false;
+                }
+                if (conv) {
+                    // Exact gate: limits walk over these durations.
+                    double p = sp.p0, v = sp.v0, a = sp.a0, total = 0.0;
+                    bool entered = sync_inside(sp, v, a);
+                    bool limits_ok = true;
+                    for (int k = 0; k < 7 && limits_ok; ++k) {
+                        const double dt = t_new[k];
+                        if (dt <= 0.0) continue;
+                        const double jj = class_jerks[cls][k];
+                        if (jj != 0.0 && a * (a + dt * jj) < 0.0 && entered) {
+                            const double tz = -a / jj;
+                            if (tz > 0.0 && tz < dt) {
+                                const double vz = v + tz * (a + tz * jj / 2);
+                                if (vz > sp.v_max + oracle::kLimitSlack || vz < -sp.v_max - oracle::kLimitSlack) {
+                                    limits_ok = false;
+                                }
+                            }
+                        }
+                        if (sp.has_position) p += dt * (v + dt * (a / 2 + dt * jj / 6));
+                        v += dt * (a + dt * jj / 2);
+                        a += dt * jj;
+                        total += dt;
+                        if (!entered && sync_inside(sp, v, a)) entered = true;
+                        if (entered && !sync_inside(sp, v, a)) limits_ok = false;
+                    }
+                    if (limits_ok && std::abs(total - tf) <= 1e-6 * std::max(1.0, tf)
+                        && std::abs(v - sp.vf) <= tol_of(sp.vf)
+                        && std::abs(a - sp.af) <= tol_of(sp.af)
+                        && (!sp.has_position || std::abs(p - sp.pf) <= tol_of(sp.pf))) {
+                        return true;
+                    }
+                    break;
+                }
+
+                std::copy(t_new, t_new + 7, t);
+                std::copy(r_new, r_new + 4, r);
+            }
+        }
+    }
+    return false;
+}
+
+
+template<size_t DOFs>
+int run_sync_sweep_t(int count, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> pos(-10.0, 10.0);
+    std::uniform_real_distribution<double> vmax_dist(0.5, 10.0);
+    std::uniform_real_distribution<double> amax_dist(0.5, 10.0);
+    std::uniform_real_distribution<double> jexp(std::log(0.3), std::log(15.0));
+
+    int total = 0, errors = 0, violation_inputs = 0, rejected = 0;
+    int non_tight = 0, probe_smaller = 0, brake_domain = 0;
+    std::map<int, int> err_codes;
+    int err_all_ref = 0, err_partial_ref = 0, err_consistent = 0, err_no_common_tf = 0;
+    double max_gap = 0.0;
+
+    for (int i = 0; i < count; ++i) {
+        Ruckig<DOFs> ruckig{0.005};
+        InputParameter<DOFs> inp;
+        inp.synchronization = Synchronization::Time;
+        const bool is_position = (i % 2 == 0);
+        inp.control_interface = is_position ? ControlInterface::Position : ControlInterface::Velocity;
+
+        SyncProblem sp[DOFs];
+        for (size_t d = 0; d < DOFs; ++d) {
+            const double v_max = vmax_dist(rng);
+            const double a_max = amax_dist(rng);
+            const double j_max = std::exp(jexp(rng));
+            sp[d].has_position = is_position;
+            sp[d].v_max = v_max;
+            sp[d].a_max = a_max;
+            sp[d].j_max = j_max;
+            std::uniform_real_distribution<double> vdd(-0.8 * v_max, 0.8 * v_max);
+            std::uniform_real_distribution<double> add(-0.8 * a_max, 0.8 * a_max);
+            sp[d].v0 = vdd(rng);
+            sp[d].vf = vdd(rng);
+            sp[d].a0 = add(rng);
+            sp[d].af = add(rng) * (0.99 / 0.8);
+            inp.max_velocity[d] = v_max;
+            inp.max_acceleration[d] = a_max;
+            inp.min_acceleration = std::array<double, DOFs>{};
+            for (size_t k = 0; k < DOFs; ++k) {
+                inp.min_acceleration.value()[k] = -inp.max_acceleration[k];
+            }
+            inp.max_jerk[d] = j_max;
+            if (is_position) {
+                sp[d].p0 = pos(rng);
+                sp[d].pf = pos(rng);
+                inp.current_position[d] = sp[d].p0;
+                inp.target_position[d] = sp[d].pf;
+            } else {
+                sp[d].p0 = 0.0;
+                sp[d].pf = 0.0;
+            }
+            inp.current_velocity[d] = sp[d].v0;
+            inp.current_acceleration[d] = sp[d].a0;
+            inp.target_velocity[d] = sp[d].vf;
+            inp.target_acceleration[d] = sp[d].af;
+        }
+
+        bool any_doomed_pre = false;
+        for (size_t d = 0; d < DOFs; ++d) {
+            any_doomed_pre |= sync_state_doomed(sp[d].v0, sp[d].a0, sp[d].v_max, sp[d].j_max)
+                || sync_state_doomed(sp[d].vf, sp[d].af, sp[d].v_max, sp[d].j_max)
+                || std::abs(sp[d].a0) > sp[d].a_max + 1e-9
+                || std::abs(sp[d].af) > sp[d].a_max + 1e-9;
+        }
+
+        Trajectory<DOFs> traj;
+        const Result result = ruckig.calculate(inp, traj);
+        ++total;
+        if (result == Result::ErrorInvalidInput) {
+            ++rejected;
+            continue;
+        }
+        if (result != Result::Working) {
+            if (any_doomed_pre) {
+                ++brake_domain;
+            } else {
+                ++errors;
+                err_codes[static_cast<int>(result)]++;
+                // Attribute: is there a COMMON tf where every DoF has a
+                // valid profile? Per-DoF solvability alone is not enough --
+                // the intersection of feasible-duration sets may be empty.
+                bool all_ref = true;
+                bool any_ref = false;
+                double lb_all = 0.0;
+                for (size_t d = 0; d < DOFs; ++d) {
+                    RefProblem rp{{sp[d].v_max, -sp[d].v_max, sp[d].a_max, -sp[d].a_max}, sp[d].j_max};
+                    Traj ref_traj;
+                    double ref_dur = 0.0;
+                    const bool found = reference_best(rp, sp[d].v0, sp[d].a0, sp[d].vf, sp[d].af,
+                                                      ref_traj, ref_dur);
+                    all_ref &= found;
+                    any_ref |= found;
+                    if (found) lb_all = std::max(lb_all, ref_dur);
+                }
+
+                bool common_tf = false;
+                if (all_ref) {
+                    const double horizon = lb_all * 4.0 + 10.0;
+                    double tfv = lb_all;
+                    while (tfv <= horizon && !common_tf) {
+                        bool all_ok = true;
+                        for (size_t d = 0; d < DOFs && all_ok; ++d) {
+                            all_ok = sync_feasible_at_tf(sp[d], tfv, nullptr,
+                                seed * 104729u + static_cast<unsigned>(i) * 17u + static_cast<unsigned>(d));
+                        }
+                        common_tf = all_ok;
+                        tfv += std::max(0.05, lb_all * 0.02);
+                    }
+                }
+
+                if (all_ref && common_tf) {
+                    ++err_all_ref;
+                    if (err_all_ref <= 3) {
+                        std::printf("DEFECT-CANDIDATE result=%d\n", static_cast<int>(result));
+                        for (size_t d = 0; d < DOFs; ++d) {
+                            std::printf("  dof %zu: v0=%.17g a0=%.17g vf=%.17g af=%.17g vmax=%.17g amax=%.17g jmax=%.17g\n",
+                                d, sp[d].v0, sp[d].a0, sp[d].vf, sp[d].af, sp[d].v_max, sp[d].a_max, sp[d].j_max);
+                        }
+                    }
+                } else if (all_ref) {
+                    ++err_no_common_tf;
+                } else if (any_ref) {
+                    ++err_partial_ref;
+                } else {
+                    ++err_consistent;
+                }
+                if (errors <= 3) {
+                std::printf("ERR-CASE result=%d\n", static_cast<int>(result));
+                    for (size_t d = 0; d < DOFs; ++d) {
+                        std::printf("  dof %zu: v0=%.17g a0=%.17g vf=%.17g af=%.17g vmax=%.17g amax=%.17g jmax=%.17g tmin=%.9g\n",
+                            d, sp[d].v0, sp[d].a0, sp[d].vf, sp[d].af, sp[d].v_max, sp[d].a_max, sp[d].j_max,
+                            traj.get_independent_min_durations()[d]);
+                    }
+                }
+            }
+            continue;
+        }
+
+        const double t_sync = traj.get_duration();
+        bool any_violation = false;
+        double lb = 0.0;
+        bool any_brake = false;
+        bool any_doomed = any_doomed_pre;
+        for (size_t d = 0; d < DOFs; ++d) {
+            const Profile& prof = traj.get_first_profiles()[d];
+
+            // Strict validation away from the brake domain only; doomed
+            // states receive brake responses by design.
+            if (!any_doomed) {
+                std::vector<Violation> vv;
+                sync_validate_profile(prof, sp[d], vv);
+                if (!vv.empty()) any_violation = true;
+            }
+            const double dur_d = prof.brake.duration + prof.t_sum.back();
+            if (std::abs(dur_d - t_sync) > 1e-6 * std::max(1.0, t_sync)) {
+                any_violation = true;
+            }
+            lb = std::max(lb, traj.get_independent_min_durations()[d]);
+            if (prof.brake.duration > 0.0) any_brake = true;
+        }
+        if (any_doomed) ++brake_domain;
+        else if (any_violation) {
+            ++violation_inputs;
+        }
+
+        if (any_brake || t_sync <= lb + 1e-9) continue;
+        ++non_tight;
+
+        const auto all_feasible_at = [&](double tf) {
+            for (size_t d = 0; d < DOFs; ++d) {
+                if (!sync_feasible_at_tf(sp[d], tf,
+                        traj.get_first_profiles()[d].t.data(),
+                        seed * 7919u + static_cast<unsigned>(i) * 131u + static_cast<unsigned>(d))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        if (all_feasible_at(t_sync - 1e-9)) continue;
+
+        double best_feasible = std::numeric_limits<double>::infinity();
+        bool found = false;
+        const int grid_n = 8;
+        for (int k = 1; k <= grid_n && !found; ++k) {
+            const double cand = lb + (t_sync - lb) * (k / static_cast<double>(grid_n)) * 0.999;
+            if (all_feasible_at(cand)) {
+                best_feasible = cand;
+                found = true;
+            }
+        }
+        if (found) {
+            double low_infeasible = lb;
+            double high_feasible = best_feasible;
+            for (int it = 0; it < 10; ++it) {
+                const double mid = 0.5 * (low_infeasible + high_feasible);
+                if (t_sync - mid < 1e-12 || mid <= lb + 1e-12) break;
+                if (all_feasible_at(mid)) high_feasible = mid;
+                else low_infeasible = mid;
+            }
+            const double gap = t_sync - high_feasible;
+            if (gap > max_gap) max_gap = gap;
+            if (gap > std::max(1e-3, 1e-3 * t_sync)) {
+                ++probe_smaller;
+                if (probe_smaller <= 3) {
+                    std::printf("OVER-BLOCK t_sync=%.9g feasible-tf=%.9g lb=%.9g\n", t_sync, high_feasible, lb);
+                    for (size_t d = 0; d < DOFs; ++d) {
+                        std::printf("  dof %zu: v0=%.17g a0=%.17g vf=%.17g af=%.17g p0=%.17g pf=%.17g vmax=%.17g amax=%.17g jmax=%.17g tmin=%.9g\n",
+                            d, sp[d].v0, sp[d].a0, sp[d].vf, sp[d].af, sp[d].p0, sp[d].pf,
+                            sp[d].v_max, sp[d].a_max, sp[d].j_max,
+                            traj.get_independent_min_durations()[d]);
+                    }
+                }
+            }
+        }
+    }
+
+    std::printf("sync sweep (%zu DoF): %d inputs | rejected=%d errors=%d violation-inputs=%d brake-domain=%d | non-tight=%d smaller-tf-found=%d max-gap=%.6g\n",
+                static_cast<size_t>(DOFs), total, rejected, errors, violation_inputs,
+                brake_domain, non_tight, probe_smaller, max_gap);
+    for (const auto& [code, n] : err_codes) {
+        std::printf("  err code %d: %d\n", code, n);
+    }
+    std::printf("  error attribution: common-tf-exists=%d all-solve-no-common-tf=%d partial-ref=%d consistent-refusal=%d\n",
+                err_all_ref, err_no_common_tf, err_partial_ref, err_consistent);
+    return 0;
+}
+
+int run_sync_sweep(int count, unsigned seed, int dofs) {
+    if (dofs == 2) return run_sync_sweep_t<2>(count, seed);
+    if (dofs == 3) return run_sync_sweep_t<3>(count, seed);
+    std::printf("unsupported DOFS %d\n", dofs);
+    return 1;
+}
+
+
 int main(int argc, char* argv[]) {
     if (argc >= 2 && std::strcmp(argv[1], "--case") == 0 && argc >= 9) {
         return run_case(atof(argv[2]), atof(argv[3]), atof(argv[4]), atof(argv[5]),
                         atof(argv[6]), atof(argv[7]), atof(argv[8]));
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--sweep-sync") == 0) {
+        const int count = (argc >= 3) ? std::atoi(argv[2]) : 500;
+        const unsigned seed = (argc >= 4) ? static_cast<unsigned>(std::atoi(argv[3])) : 42u;
+        const int dofs = (argc >= 5) ? std::atoi(argv[4]) : 2;
+        return run_sync_sweep(count, seed, dofs);
     }
     if (argc >= 2 && std::strcmp(argv[1], "--sweep-position2-ref") == 0) {
         const int count = (argc >= 3) ? std::atoi(argv[2]) : 1000;
