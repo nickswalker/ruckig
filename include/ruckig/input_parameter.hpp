@@ -199,6 +199,11 @@ public:
                 return false;
             }
 
+            // Skip state-limit checks for disabled DoFs ("ignored in calculation")
+            if (!enabled[dof]) {
+                continue;
+            }
+
             if (check_current_state_within_limits) {
                 if (a0 > aMax) {
                     if constexpr (throw_validation_error) {
