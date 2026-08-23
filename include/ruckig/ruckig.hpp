@@ -230,7 +230,113 @@ public:
             return Result::ErrorInvalidInput;
         }
 
-        return calculator.template calculate<throw_error>(input, trajectory, delta_time, was_interrupted);
+        // The waypoint path is served by the cloud calculator; its numerics
+        // are not affected by local unit magnitudes.
+        const bool waypoints_path = !input.intermediate_positions.empty() && input.control_interface == ControlInterface::Position;
+
+        Result result = calculator.template calculate<throw_error>(input, trajectory, delta_time, was_interrupted);
+        if (waypoints_path || was_interrupted || result == Result::Working || result == Result::Finished || input.duration_discretization != DurationDiscretization::Continuous) {
+            return result;
+        }
+
+        // Failure-triggered normalized retry (scaling theorem): a problem
+        // whose coordinates live far from O(1) magnitudes can fail purely
+        // from floating-point range effects. Re-solve in a unit box with
+        // length scale L and time scale theta = sqrt(L / A); durations map
+        // back as t_real = t_normalized * theta. Healthy solves never pay
+        // for this; failed ones get one extra attempt.
+        double length_scale = 0.0;
+        double accel_scale = 0.0;
+        for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+            if (!input.enabled[dof]) {
+                continue;
+            }
+            length_scale = std::max(length_scale, std::max(std::abs(input.current_position[dof]), std::abs(input.target_position[dof])));
+            accel_scale = std::max(accel_scale, input.max_acceleration[dof]);
+        }
+
+        if (!(length_scale > 0.0 && accel_scale > 0.0)) {
+            return result;
+        }
+
+        // Uniform physical scaling keeps theta constant, so the trigger is
+        // the absolute magnitude of the coordinates (documented failure band
+        // around 1e6..1e8), not theta itself.
+        double vel_scale = 0.0;
+        double jerk_scale = 0.0;
+        for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+            if (!input.enabled[dof]) {
+                continue;
+            }
+            vel_scale = std::max(vel_scale, input.max_velocity[dof]);
+            jerk_scale = std::max(jerk_scale, input.max_jerk[dof]);
+        }
+        const double magnitude = std::max({length_scale, vel_scale, accel_scale, jerk_scale});
+        const double theta = std::sqrt(length_scale / accel_scale);
+        if (!(magnitude > 1e4 || (magnitude > 0.0 && magnitude < 1e-4))) {
+            return result;
+        }
+
+        const double inv_l = 1.0 / length_scale;
+
+        std::optional<Trajectory<DOFs, CustomVector>> scaled_trajectory;
+        auto make_scaled_trajectory = [&]() {
+            if constexpr (DOFs == 0) {
+                scaled_trajectory.emplace(degrees_of_freedom);
+            } else {
+                scaled_trajectory.emplace();
+            }
+        };
+
+        auto scale_position = [&](double v) { return v * inv_l; };
+        auto scale_velocity = [&](double v) { return v * theta * inv_l; };
+        auto scale_acceleration = [&](double v) { return v * theta * theta * inv_l; };
+        auto scale_jerk = [&](double v) { return v * theta * theta * theta * inv_l; };
+
+        auto scaled = input;
+        for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+            if (!input.enabled[dof]) {
+                continue;
+            }
+            scaled.current_position[dof] = scale_position(input.current_position[dof]);
+            scaled.current_velocity[dof] = scale_velocity(input.current_velocity[dof]);
+            scaled.current_acceleration[dof] = scale_acceleration(input.current_acceleration[dof]);
+            scaled.target_position[dof] = scale_position(input.target_position[dof]);
+            scaled.target_velocity[dof] = scale_velocity(input.target_velocity[dof]);
+            scaled.target_acceleration[dof] = scale_acceleration(input.target_acceleration[dof]);
+            scaled.max_velocity[dof] = scale_velocity(input.max_velocity[dof]);
+            scaled.max_acceleration[dof] = scale_acceleration(input.max_acceleration[dof]);
+            scaled.max_jerk[dof] = scale_jerk(input.max_jerk[dof]);
+            if (input.min_velocity) {
+                scaled.min_velocity.value()[dof] = scale_velocity(input.min_velocity.value()[dof]);
+            }
+            if (input.min_acceleration) {
+                scaled.min_acceleration.value()[dof] = scale_acceleration(input.min_acceleration.value()[dof]);
+            }
+            if constexpr (DOFs == 0) { } else {
+                scaled.enabled[dof] = input.enabled[dof];
+            }
+        }
+        for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+            scaled.max_position[dof] = scale_position(scaled.max_position[dof]);
+            scaled.min_position[dof] = scale_position(scaled.min_position[dof]);
+        }
+        if (input.minimum_duration) {
+            scaled.minimum_duration = input.minimum_duration.value() / theta;
+        }
+
+        make_scaled_trajectory();
+        Result scaled_result = calculator.template calculate<throw_error>(scaled, scaled_trajectory.value(), delta_time, was_interrupted);
+        if (scaled_result != Result::Working || was_interrupted) {
+            return result;
+        }
+
+        // Unscale the solution back to physical units.
+        // Replace the failed attempt's output, then map back to physical units.
+        trajectory = scaled_trajectory.value();
+        trajectory.rescale(length_scale, theta);
+
+        return Result::Working;
     }
 
     //! Get the next output state (with step delta_time) along the calculated trajectory for the given input
