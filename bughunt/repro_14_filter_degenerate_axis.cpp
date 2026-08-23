@@ -40,7 +40,7 @@ int main() {
     auto kept2 = otg.filter_intermediate_positions(w2, thr);
     std::printf("control:          kept=%zu\n", kept2.size());
 
-    if (kept.empty() && !kept2.empty()) {
+    if (kept.size() != 1 || kept2.size() != 1) {
         std::printf("FAIL: off-line waypoint dropped when a DoF has zero displacement\n");
         return 1;
     }
