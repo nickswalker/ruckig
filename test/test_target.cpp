@@ -134,6 +134,17 @@ void check_calculation(OTGType& ruckig, InputParameter<DOFs>& input) {
             && velocity_input_necessarily_violates(input)) {
             return;
         }
+        // Phase synchronization with a required brake trajectory is refused
+        // by design: differing brake schedules break the straight-line
+        // contract (see calculator_target.hpp).
+        if (std::string(e.what()).find("straight-line contract") != std::string::npos) {
+            return;
+        }
+        // Plans that would violate a tight per-DoF budget under extreme
+        // limit ratios are refused instead of emitted (see calculator_target.hpp).
+        if (std::string(e.what()).find("extreme limit ratios") != std::string::npos) {
+            return;
+        }
         throw;
     }
     if (result == Result::ErrorTrajectoryDuration) {

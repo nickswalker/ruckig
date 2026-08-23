@@ -438,6 +438,26 @@ public:
 
         // Phase Synchronization
         if (limiting_dof && std::any_of(inp_per_dof_synchronization.begin(), inp_per_dof_synchronization.end(), [](Synchronization s){ return s == Synchronization::Phase; })) {
+            // Phase synchronization scales one limiting profile
+            // proportionally onto the others. A DoF that first has to brake
+            // back into the limits box runs on its own time schedule, which
+            // breaks the proportional (straight-line) contract. Refuse the
+            // combination explicitly instead of emitting motion that is
+            // neither phase-synchronized nor valid.
+            bool any_participating_brake {false};
+            for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+                if (inp_enabled[dof] && inp_per_dof_synchronization[dof] == Synchronization::Phase && traj.profiles[0][dof].brake.duration > 0.0) {
+                    any_participating_brake = true;
+                    break;
+                }
+            }
+            if (any_participating_brake) {
+                if constexpr (throw_error) {
+                    throw RuckigError("phase synchronization with a brake trajectory cannot preserve the straight-line contract.");
+                }
+                return Result::ErrorSynchronizationCalculation;
+            }
+
             const Profile& p_limiting = traj.profiles[0][limiting_dof.value()];
             if (is_input_collinear(inp, p_limiting.direction, limiting_dof.value())) {
                 bool found_time_synchronization {true};
