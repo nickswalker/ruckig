@@ -237,6 +237,15 @@ public:
     Result update(const InputParameter<DOFs, CustomVector>& input, OutputParameter<DOFs, CustomVector>& output) {
         const auto start = std::chrono::steady_clock::now();
 
+        if (delta_time <= 0.0) {
+            // Stepping requires a control cycle; the offline default of -1
+            // would integrate backwards and emit diverging states.
+            if constexpr (throw_error) {
+                throw RuckigError("update requires a valid control cycle: construct the ruckig instance with a positive delta_time.");
+            }
+            return Result::ErrorInvalidInput;
+        }
+
         if constexpr (DOFs == 0 && throw_error) {
             if (degrees_of_freedom != input.degrees_of_freedom || degrees_of_freedom != output.degrees_of_freedom) {
                 throw RuckigError("mismatch in degrees of freedom (vector size).");
