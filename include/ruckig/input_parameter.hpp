@@ -393,6 +393,13 @@ public:
             }
         }
 
+        if (minimum_duration && std::isnan(minimum_duration.value())) {
+            if constexpr (throw_validation_error) {
+                throw RuckigError("minimum duration should be a valid number.");
+            }
+            return false;
+        }
+
         if (!intermediate_positions.empty() && control_interface == ControlInterface::Position) {
             if (minimum_duration || duration_discretization != DurationDiscretization::Continuous) {
                 if constexpr (throw_validation_error) {
