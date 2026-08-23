@@ -198,7 +198,6 @@ public:
                 }
                 return false;
             }
-
             // Skip state-limit checks for disabled DoFs ("ignored in calculation")
             if (!enabled[dof]) {
                 continue;
@@ -281,13 +280,6 @@ public:
                     return false;
                 }
 
-
-                if (std::isinf(max_acceleration[dof]) && std::isinf(max_jerk[dof])) {
-                    if constexpr (throw_validation_error) {
-                        throw RuckigError("first-order velocity control (both acceleration and jerk limits infinite) is not supported.");
-                    }
-                    return false;
-                }
                 if (check_current_state_within_limits) {
                     if (v0 > vMax) {
                         if constexpr (throw_validation_error) {
@@ -362,6 +354,13 @@ public:
                     return false;
                 }
 
+                if (std::isinf(max_acceleration[dof]) && std::isinf(max_jerk[dof])) {
+                    if constexpr (throw_validation_error) {
+                        throw RuckigError("first-order velocity control (both acceleration and jerk limits infinite) is not supported.");
+                    }
+                    return false;
+                }
+
                 if (check_current_state_within_limits) {
                     if (v0 > vMax) {
                         if constexpr (throw_validation_error) {
@@ -392,6 +391,7 @@ public:
                 }
             }
         }
+
 
         if (minimum_duration && std::isnan(minimum_duration.value())) {
             if constexpr (throw_validation_error) {
@@ -446,6 +446,48 @@ public:
                     }
                     return false;
                 }
+            }
+
+            for (const auto& wp : intermediate_positions) {
+                for (size_t d = 0; d < degrees_of_freedom; ++d) {
+                    if (std::isnan(wp[d])) {
+                        if constexpr (throw_validation_error) {
+                            throw RuckigError("intermediate position of DoF " + std::to_string(d) + " should be a valid number.");
+                        }
+                        return false;
+                    }
+                }
+            }
+
+            // Per-section parameters hold one entry per section, i.e.
+            // intermediate_positions.size() + 1 (final section included).
+            const size_t expected_per_section_size = intermediate_positions.size() + 1;
+            auto check_per_section_size = [&](const auto& vec, const char* name) -> bool {
+                if (vec && vec->size() != expected_per_section_size) {
+                    if constexpr (throw_validation_error) {
+                        throw RuckigError(std::string("per-section parameter '") + name + "' has " + std::to_string(vec->size()) + " entries but " + std::to_string(expected_per_section_size) + " are required (one per section including final).");
+                    }
+                    return false;
+                }
+                return true;
+            };
+            if (!check_per_section_size(per_section_max_velocity, "per_section_max_velocity")) {
+                return false;
+            }
+            if (!check_per_section_size(per_section_max_acceleration, "per_section_max_acceleration")) {
+                return false;
+            }
+            if (!check_per_section_size(per_section_max_jerk, "per_section_max_jerk")) {
+                return false;
+            }
+            if (!check_per_section_size(per_section_min_velocity, "per_section_min_velocity")) {
+                return false;
+            }
+            if (!check_per_section_size(per_section_min_acceleration, "per_section_min_acceleration")) {
+                return false;
+            }
+            if (!check_per_section_size(per_section_minimum_duration, "per_section_minimum_duration")) {
+                return false;
             }
         }
 
