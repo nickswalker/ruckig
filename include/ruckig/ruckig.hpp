@@ -188,6 +188,13 @@ public:
     //! Validate the input as well as the Ruckig instance for trajectory calculation
     template<bool throw_validation_error = true>
     bool validate_input(const InputParameter<DOFs, CustomVector>& input, bool check_current_state_within_limits = false, bool check_target_state_within_limits = true) const {
+        if (degrees_of_freedom == 0) {
+            if constexpr (throw_validation_error) {
+                throw RuckigError("the ruckig instance was constructed with zero degrees of freedom.");
+            }
+            return false;
+        }
+
         if (!input.template validate<throw_validation_error>(check_current_state_within_limits, check_target_state_within_limits)) {
             return false;
         }
