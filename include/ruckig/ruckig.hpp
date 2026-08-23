@@ -135,9 +135,25 @@ public:
                 double t_start_max = 0.0;
                 double t_end_min = 1.0;
                 for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
-                    const double h0 = (pos_current[dof] - pos_start[dof]) / (pos_end[dof] - pos_start[dof]);
-                    const double t_start = h0 - threshold_distance[dof] / std::abs(pos_end[dof] - pos_start[dof]);
-                    const double t_end = h0 + threshold_distance[dof] / std::abs(pos_end[dof] - pos_start[dof]);
+                    const double delta_start_end = pos_end[dof] - pos_start[dof];
+                    const double offset = pos_current[dof] - pos_start[dof];
+
+                    if (delta_start_end == 0.0) {
+                        // Degenerate axis: the anchor line holds this DoF
+                        // constant, so either every point on it satisfies the
+                        // threshold (no restriction on the projection
+                        // parameter), or none does.
+                        if (std::abs(offset) > threshold_distance[dof]) {
+                            are_all_below = false;
+                            break;
+                        }
+                        continue;
+                    }
+
+                    // Is there a point t on the line that holds the threshold?
+                    const double h0 = offset / delta_start_end;
+                    const double t_start = h0 - threshold_distance[dof] / std::abs(delta_start_end);
+                    const double t_end = h0 + threshold_distance[dof] / std::abs(delta_start_end);
 
                     t_start_max = std::max(t_start, t_start_max);
                     t_end_min = std::min(t_end, t_end_min);
