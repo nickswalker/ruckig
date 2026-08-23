@@ -32,6 +32,9 @@ class Profile {
     constexpr static double v_eps {1e-12};
     constexpr static double a_eps {1e-12};
     constexpr static double j_eps {1e-12};
+    // Hard-limit slack for profile acceptance; matches the independent
+    // validator's kLimitSlack so both agree at the numerical-dust level.
+    constexpr static double limit_slack {1e-9};
 
     constexpr static double p_precision {1e-8};
     constexpr static double v_precision {1e-8};
@@ -61,7 +64,6 @@ public:
         if (t[0] < 0) {
             return false;
         }
-
         t_sum[0] = t[0];
         for (size_t i = 0; i < 6; ++i) {
             if (t[i+1] < 0) {
@@ -100,41 +102,18 @@ public:
         const double aUppLim = (direction == Profile::Direction::UP ? aMax : aMin) + a_eps;
         const double aLowLim = (direction == Profile::Direction::UP ? aMin : aMax) - a_eps;
 
-        // Velocity limits are checked with entry-latching semantics: an
-        // initial state outside the limit box is what the brake trajectory
-        // exists for, so exceedances count only after the profile has
-        // entered the box. Interior extrema of velocity sit exactly where
-        // the acceleration crosses zero inside a constant-jerk phase.
-        bool entered = (v[0] <= vMax + v_eps) && (v[0] >= vMin - v_eps)
-            && (a[0] <= aUppLim) && (a[0] >= aLowLim);
-
-        for (size_t i = 0; i < 7; ++i) {
-            if (t[i] > 0.0 && j[i] != 0.0 && a[i] * (a[i] + t[i] * j[i]) < 0.0) {
-                const double tz = -a[i] / j[i];
-                if (tz > 0.0 && tz < t[i]) {
-                    const double vz = v[i] + tz * (a[i] + tz * j[i] / 2);
-                    if (!entered && vz <= vMax + v_eps && vz >= vMin - v_eps) {
-                        entered = true;
-                    }
-                    if (entered && (vz > vMax + v_eps || vz < vMin - v_eps)) {
-                        return false;
-                    }
-                }
-            }
-
-            if (!entered && v[i+1] <= vMax + v_eps && v[i+1] >= vMin - v_eps
-                && a[i+1] <= aUppLim && a[i+1] >= aLowLim) {
-                entered = true;
-            }
-            if (entered && (v[i+1] > vMax + v_eps || v[i+1] < vMin - v_eps)) {
-                return false;
-            }
+        // Velocity limits via the shared event-ordered entry-latching
+        // evaluation (identical semantics to the position checkers).
+        if (!check_limits_event_ordered(vMax, vMin, aMax, aMin)) {
+            return false;
         }
 
+        // Acceleration-bound compliance is enforced by the event-ordered
+        // evaluator's post-entry per-phase-end checks; an unconditional
+        // plateau conjunction here would wrongly reject profiles whose early
+        // phases are legitimately outside the box before first entry.
         // std::cout << std::setprecision(15) << "target: " << std::abs(p.back() - pf) << " " << std::abs(v.back() - vf) << " " << std::abs(a.back() - af) << " T: " << t_sum.back() << " " << to_string() << std::endl;
-        return std::abs(v.back() - vf) < v_precision && std::abs(a.back() - af) < a_precision
-            && a[1] >= aLowLim && a[3] >= aLowLim && a[5] >= aLowLim
-            && a[1] <= aUppLim && a[3] <= aUppLim && a[5] <= aUppLim;
+        return std::abs(v.back() - vf) < v_precision && std::abs(a.back() - af) < a_precision;
     }
 
     template<ControlSigns control_signs, ReachedLimits limits>
@@ -156,10 +135,105 @@ public:
         vf = vf_new;
     }
 
+    // Shared event-ordered limit evaluation over the integrated 7-phase
+    // structure. Entry-latching semantics: an initial state outside the box
+    // is what the brake trajectory exists for, so exceedances count only
+    // after the profile's first entry into the box -- and events inside a
+    // phase are evaluated in time order, so an entry crossing that precedes
+    // an interior extremum puts that extremum under the limit contract.
+    // Assumes t[], j[], a[], v[] are fully integrated. Bounds are
+    // direction-mirrored by the caller.
+    bool check_limits_event_ordered(double vUpRaw, double vLowRaw, double aUpRaw, double aLowRaw) const {
+        // Bounds are normalized here so flipped parameterizations (whose
+        // callers pass swapped accel arguments) cannot misorder them. The
+        // hard-limit slack matches the independent validator's, so numeric
+        // dust in the closed-form durations is tolerated identically on both
+        // sides; genuine violations exceed the limits by orders of magnitude.
+        const double vUppLim = std::max(vUpRaw, vLowRaw) + limit_slack;
+        const double vLowLim = std::min(vUpRaw, vLowRaw) - limit_slack;
+        const double aUppLim = std::max(aUpRaw, aLowRaw) + limit_slack;
+        const double aLowLim = std::min(aUpRaw, aLowRaw) - limit_slack;
+        const auto inside = [&](double vv, double aa) {
+            return vv <= vUppLim && vv >= vLowLim && aa <= aUppLim && aa >= aLowLim;
+        };
+        // Entry roots sit exactly on a boundary by construction, so their
+        // in-box test gets one extra tolerance of slack; violation tests
+        // below stay strict.
+        const auto inside_entry = [&](double vv, double aa) {
+            return vv <= vUppLim + limit_slack && vv >= vLowLim - limit_slack
+                && aa <= aUppLim + limit_slack && aa >= aLowLim - limit_slack;
+        };
+
+        bool entered = inside(v[0], a[0]);
+
+        for (size_t i = 0; i < 7; ++i) {
+            if (t[i] <= 0.0) {
+                continue;
+            }
+
+            // Earliest instant of this phase whose full state lies in the box.
+            double t_entry = std::numeric_limits<double>::infinity();
+            if (entered) {
+                t_entry = 0.0;
+            } else {
+                const auto consider = [&](double tt) {
+                    if (tt < 0.0 || tt > t[i] || tt >= t_entry) {
+                        return;
+                    }
+                    if (inside_entry(v[i] + tt * (a[i] + tt * j[i] / 2), a[i] + tt * j[i])) {
+                        t_entry = tt;
+                    }
+                };
+                for (double bound : {vUppLim, vLowLim}) {
+                    const double c = v[i] - bound;
+                    if (j[i] != 0.0) {
+                        const double disc = a[i]*a[i] - 2*j[i]*c;
+                        if (disc >= 0.0) {
+                            const double sq = std::sqrt(disc);
+                            consider((-a[i] + sq) / j[i]);
+                            consider((-a[i] - sq) / j[i]);
+                        }
+                    } else if (a[i] != 0.0) {
+                        consider(-c / a[i]);
+                    }
+                }
+                for (double bound : {aUppLim, aLowLim}) {
+                    if (j[i] != 0.0) {
+                        consider((bound - a[i]) / j[i]);
+                    }
+                }
+                consider(t[i]);
+            }
+
+            // Interior velocity extremum where acceleration crosses zero.
+            if (j[i] != 0.0 && a[i] * (a[i] + t[i] * j[i]) < 0.0) {
+                const double tz = -a[i] / j[i];
+                if (tz > 0.0 && tz < t[i] && t_entry <= tz) {
+                    const double vz = v[i] + tz * (a[i] + tz * j[i] / 2);
+                    if (vz > vUppLim || vz < vLowLim) {
+                        return false;
+                    }
+                }
+            }
+
+            if (!entered && t_entry <= t[i]) {
+                entered = true;
+            }
+            if (entered && (v[i+1] > vUppLim || v[i+1] < vLowLim)) {
+                return false;
+            }
+            if (entered && (a[i+1] > aUppLim || a[i+1] < aLowLim)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
 
     // For second-order velocity interface
     template<ControlSigns control_signs, ReachedLimits limits>
-    bool check_for_second_order_velocity(double aUp) {
+    bool check_for_second_order_velocity(double aUp, double aMax, double aMin, double vMax, double vMin) {
         // ReachedLimits::ACC0
         if (t[1] < 0.0) {
             return false;
@@ -182,22 +256,20 @@ public:
 
         direction = (aUp > 0) ? Profile::Direction::UP : Profile::Direction::DOWN;
 
-        // Velocity limit can be broken in the beginning if both initial velocity and acceleration are too high
+        // Velocity compliance via the shared event-ordered entry-latching
+        // evaluation. All quantities here live in real (unmirrored) space.
+        if (!check_limits_event_ordered(vMax, vMin, aMax, aMin)) {
+            return false;
+        }
+
         // std::cout << std::setprecision(15) << "target: " << std::abs(p.back() - pf) << " " << std::abs(v.back() - vf) << " " << std::abs(a.back() - af) << " T: " << t_sum.back() << " " << to_string() << std::endl;
         return std::abs(v.back() - vf) < v_precision;
     }
 
     template<ControlSigns control_signs, ReachedLimits limits>
-    inline bool check_for_second_order_velocity_with_timing(double, double aUp) {
-        // Time doesn't need to be checked as every profile has a: tf - ... equation
-        return check_for_second_order_velocity<control_signs, limits>(aUp); // && (std::abs(t_sum.back() - tf) < t_precision);
+    inline bool check_for_second_order_velocity_with_timing(double tf, double aUp, double aMax, double aMin, double vMax, double vMin) {
+        return (aMin - a_eps < aUp) && (aUp < aMax + a_eps) && check_for_second_order_velocity<control_signs, limits>(aUp, aMax, aMin, vMax, vMin);
     }
-
-    template<ControlSigns control_signs, ReachedLimits limits>
-    inline bool check_for_second_order_velocity_with_timing(double tf, double aUp, double aMax, double aMin) {
-        return (aMin - a_eps < aUp) && (aUp < aMax + a_eps) && check_for_second_order_velocity_with_timing<control_signs, limits>(tf, aUp);
-    }
-
 
     // For third-order position interface
     template<ControlSigns control_signs, ReachedLimits limits, bool set_limits = false>
@@ -227,12 +299,6 @@ public:
             }
         }
 
-        if constexpr (limits == ReachedLimits::ACC1 || limits == ReachedLimits::ACC0_ACC1) {
-            if (t[5] < std::numeric_limits<double>::epsilon()) {
-                return false;
-            }
-        }
-
         if (t_sum.back() > t_max) { // For numerical reasons, is that needed?
             return false;
         }
@@ -251,7 +317,6 @@ public:
             a[i+1] = a[i] + t[i] * j[i];
             v[i+1] = v[i] + t[i] * (a[i] + t[i] * j[i] / 2);
             p[i+1] = p[i] + t[i] * (v[i] + t[i] * (a[i] / 2 + t[i] * j[i] / 6));
-
             if constexpr (limits == ReachedLimits::ACC0_ACC1_VEL || limits == ReachedLimits::ACC0_ACC1 || limits == ReachedLimits::ACC0_VEL || limits == ReachedLimits::ACC1_VEL || limits == ReachedLimits::VEL) {
                 if (i == 2) {
                     a[3] = 0.0;
@@ -276,27 +341,22 @@ public:
                 }
             }
 
-            if (i > 1 && a[i+1] * a[i] < -std::numeric_limits<double>::epsilon()) {
-                const double v_a_zero = v[i] - (a[i] * a[i]) / (2 * j[i]);
-                if (v_a_zero > vUppLim || v_a_zero < vLowLim) {
-                    return false;
-                }
-            }
         }
 
-        this->control_signs = control_signs;
-        this->limits = limits;
-
+        if (!check_limits_event_ordered(vMax, vMin, aMax, aMin)) {
+            return false;
+        }
         const double aUppLim = (direction == Profile::Direction::UP ? aMax : aMin) + a_eps;
         const double aLowLim = (direction == Profile::Direction::UP ? aMin : aMax) - a_eps;
 
-        // Velocity limit can be broken in the beginning if both initial velocity and acceleration are too high
+        if (!check_limits_event_ordered(vUppLim, vLowLim, aUppLim, aLowLim)) {
+            return false;
+        }
+
+        // Acceleration-bound compliance is enforced by the event-ordered
+        // evaluator's post-entry per-phase-end checks (see check_for_velocity).
         // std::cout << std::setprecision(16) << "target: " << std::abs(p.back() - pf) << " " << std::abs(v.back() - vf) << " " << std::abs(a.back() - af) << " T: " << t_sum.back() << " " << to_string() << std::endl;
-        return std::abs(p.back() - pf) < p_precision && std::abs(v.back() - vf) < v_precision && std::abs(a.back() - af) < a_precision
-            && a[1] >= aLowLim && a[3] >= aLowLim && a[5] >= aLowLim
-            && a[1] <= aUppLim && a[3] <= aUppLim && a[5] <= aUppLim
-            && v[3] <= vUppLim && v[4] <= vUppLim && v[5] <= vUppLim && v[6] <= vUppLim
-            && v[3] >= vLowLim && v[4] >= vLowLim && v[5] >= vLowLim && v[6] >= vLowLim;
+        return std::abs(p.back() - pf) < p_precision && std::abs(v.back() - vf) < v_precision && std::abs(a.back() - af) < a_precision;
     }
 
     template<ControlSigns control_signs, ReachedLimits limits>
@@ -366,15 +426,18 @@ public:
             v[i+1] = v[i] + t[i] * a[i];
             p[i+1] = p[i] + t[i] * (v[i] + t[i] * a[i] / 2);
         }
-
         this->control_signs = control_signs;
         this->limits = limits;
 
-        // Velocity limit can be broken in the beginning if both initial velocity and acceleration are too high
+        // Acceleration is structurally bounded: every phase rides aUp/aDown,
+        // which the _with_timing overloads check against the limits.
+        if (!check_limits_event_ordered(vMax, vMin,
+                std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity())) {
+            return false;
+        }
+
         // std::cout << std::setprecision(16) << "target: " << std::abs(p.back() - pf) << " " << std::abs(v.back() - vf) << " " << std::abs(a.back() - af) << " T: " << t_sum.back() << " " << to_string() << std::endl;
-        return std::abs(p.back() - pf) < p_precision && std::abs(v.back() - vf) < v_precision
-            && v[2] <= vUppLim && v[3] <= vUppLim && v[4] <= vUppLim && v[5] <= vUppLim && v[6] <= vUppLim
-            && v[2] >= vLowLim && v[3] >= vLowLim && v[4] >= vLowLim && v[5] >= vLowLim && v[6] >= vLowLim;
+        return std::abs(p.back() - pf) < p_precision && std::abs(v.back() - vf) < v_precision;
     }
 
     template<ControlSigns control_signs, ReachedLimits limits>

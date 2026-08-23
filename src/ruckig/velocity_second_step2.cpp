@@ -6,7 +6,7 @@
 
 namespace ruckig {
 
-VelocitySecondOrderStep2::VelocitySecondOrderStep2(double tf, double v0, double vf, double aMax, double aMin): tf(tf), _aMax(aMax), _aMin(aMin) {
+VelocitySecondOrderStep2::VelocitySecondOrderStep2(double tf, double v0, double vf, double aMax, double aMin, double vMax, double vMin): tf(tf), _vMax(vMax), _vMin(vMin), _aMax(aMax), _aMin(aMin) {
     vd = vf - v0;
 }
 
@@ -21,7 +21,7 @@ bool VelocitySecondOrderStep2::get_profile(Profile& profile) {
     profile.t[5] = 0;
     profile.t[6] = 0;
 
-    if (profile.check_for_second_order_velocity_with_timing<Profile::ControlSigns::UDDU, Profile::ReachedLimits::NONE>(tf, af, _aMax, _aMin)) {
+    if (profile.check_for_second_order_velocity_with_timing<Profile::ControlSigns::UDDU, Profile::ReachedLimits::NONE>(tf, af, _aMax, _aMin, _vMax, _vMin)) {
         profile.pf = profile.p.back();
         return true;
     }

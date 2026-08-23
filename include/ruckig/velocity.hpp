@@ -11,18 +11,21 @@ class VelocityThirdOrderStep1 {
     using ReachedLimits = Profile::ReachedLimits;
     using ControlSigns = Profile::ControlSigns;
 
-    const double a0, af;
+    const double v0, a0, af;
     const double _vMax, _vMin;
     const double _aMax, _aMin, _jMax;
 
     // Pre-calculated expressions
     double vd;
 
-    // Max 3 valid profiles
-    using ProfileIter = std::array<Profile, 4>::iterator;
-    std::array<Profile, 4> valid_profiles;
-
+    // Max 12 valid profiles: per direction parameterization at most
+    // 2 (NONE) + 1 (ACC0) + 1 (VEL touch) + 2 (ACC0_ACC1 vertices); one extra
+    // slot carries the boundary between candidates.
+    using ProfileIter = std::array<Profile, 13>::iterator;
+    std::array<Profile, 13> valid_profiles;
     void time_acc0(ProfileIter& profile, double aMax, double aMin, double jMax, bool return_after_found) const;
+    void time_acc0_acc1(ProfileIter& profile, double aMax, double aMin, double jMax, bool return_after_found) const;
+    void time_all_vel(ProfileIter& profile, double aMax, double aMin, double jMax, bool return_after_found) const;
     void time_none(ProfileIter& profile, double aMax, double aMin, double jMax, bool return_after_found) const;
 
     // Only for zero-limits case
@@ -48,8 +51,8 @@ public:
 class VelocityThirdOrderStep2 {
     using ReachedLimits = Profile::ReachedLimits;
     using ControlSigns = Profile::ControlSigns;
+    const double v0, a0, tf, af;
 
-    const double a0, tf, af;
     const double _vMax, _vMin, _aMax, _aMin, _jMax;
 
     // Pre-calculated expressions
@@ -58,6 +61,8 @@ class VelocityThirdOrderStep2 {
     bool time_acc0(Profile& profile, double aMax, double aMin, double jMax);
     bool time_none(Profile& profile, double aMax, double aMin, double jMax);
 
+    bool time_acc0_acc1(Profile& profile, double aMax, double aMin, double jMax);
+    bool time_all_vel(Profile& profile, double aMax, double aMin, double jMax);
     inline bool check_all(Profile& profile, double aMax, double aMin, double jMax) {
         return time_acc0(profile, aMax, aMin, jMax) || time_none(profile, aMax, aMin, jMax);
     }
@@ -71,11 +76,12 @@ public:
 
 //! Mathematical equations for Step 1 in second-order velocity interface: Extremal profiles
 class VelocitySecondOrderStep1 {
+    const double _vMax, _vMin;
     const double _aMax, _aMin;
     double vd; // Pre-calculated expressions
 
 public:
-    explicit VelocitySecondOrderStep1(double v0, double vf, double aMax, double aMin);
+    explicit VelocitySecondOrderStep1(double v0, double vf, double aMax, double aMin, double vMax, double vMin);
 
     bool get_profile(const Profile& input, Block& block);
 };
@@ -83,13 +89,14 @@ public:
 
 //! Mathematical equations for Step 2 in second-order velocity interface: Time synchronization
 class VelocitySecondOrderStep2 {
-    const double tf, _aMax, _aMin;
+    const double tf, _vMax, _vMin, _aMax, _aMin;
     double vd; // Pre-calculated expressions
 
 public:
-    explicit VelocitySecondOrderStep2(double tf, double v0, double vf, double aMax, double aMin);
+    explicit VelocitySecondOrderStep2(double tf, double v0, double vf, double aMax, double aMin, double vMax, double vMin);
 
     bool get_profile(Profile& profile);
 };
+
 
 } // namespace ruckig

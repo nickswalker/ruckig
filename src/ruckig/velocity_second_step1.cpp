@@ -4,7 +4,7 @@
 
 namespace ruckig {
 
-VelocitySecondOrderStep1::VelocitySecondOrderStep1(double v0, double vf, double aMax, double aMin): _aMax(aMax), _aMin(aMin) {
+VelocitySecondOrderStep1::VelocitySecondOrderStep1(double v0, double vf, double aMax, double aMin, double vMax, double vMin): _vMax(vMax), _vMin(vMin), _aMax(aMax), _aMin(aMin) {
     vd = vf - v0;
 }
 
@@ -21,7 +21,7 @@ bool VelocitySecondOrderStep1::get_profile(const Profile& input, Block& block) {
     p.t[5] = 0;
     p.t[6] = 0;
 
-    if (p.check_for_second_order_velocity<Profile::ControlSigns::UDDU, Profile::ReachedLimits::ACC0>(af)) {
+    if (p.check_for_second_order_velocity<Profile::ControlSigns::UDDU, Profile::ReachedLimits::ACC0>(af, _aMax, _aMin, _vMax, _vMin)) {
         block.t_min = p.t_sum.back() + p.brake.duration + p.accel.duration;
         return true;
     }
