@@ -137,12 +137,19 @@ state -- **zero in-box misses and zero in-box suboptimals remain** at this
 reference resolution (four-segment patterns). The in-box frontier for the
 third-order velocity interface is closed under this harness.
 
-The residual classes are brake-domain composition questions, not family
-gaps: their reference optima begin with a zero-jerk coast at the
-out-of-box acceleration before recovering (`0-`, `0+`, `0+0-` patterns).
-Upstream's architecture intends users to replan after braking rather than
-have Step 1 express recovery arcs from doomed states; serving those would
-be a product decision (compose brake + replan), not a closed-form family.
+The residual classes are brake-domain, and the decision (2026-08-22) is to
+**leave the behavior as is**: Ruckig runs in tight loops, where an error
+means the caller's recovery policy proceeds with the plant and a future call
+succeeds once the state is back inside the plannable box -- which the
+zero-in-box-miss result guarantees is reachable. Library-side
+brake-plus-replan composition would duplicate the loop's judgment with less
+plant context, and composed legs would be locally optimal only. Boundary
+condition: the caller owns the during-error policy (hold, previous plan,
+hardware ramp); for physically-doomed states the dive deepens before
+recovering, so "do nothing" is not itself a recovery policy. Possible future
+refinement if loop users ask: distinguish brake-domain refusals from
+internal failures (descent-bound certificate is already computed) instead of
+returning the same generic ErrorExecutionTimeCalculation for both.
 
 Next family work therefore moves to where in-box gaps can still exist:
 higher-resolution references (five-plus segment patterns), the position
