@@ -568,6 +568,44 @@ public:
         return Result::Working;
     }
 
+    //! Calculate the time-optimal waypoint-based trajectory
+    //!
+    //! Inputs that sit exactly on a solver knife-edge (e.g. states sampled
+    //! from a previous trajectory whose acceleration plateau ends at the
+    //! sample point) can fail Step 1/Step 2 by pure floating-point
+    //! degeneracy while infinitesimally perturbed neighbors solve. Retry
+    //! once with the start state nudged a few ULPs toward the box center;
+    //! deterministic and bounded to one extra solve on the failure path.
+    template<bool throw_error>
+    Result calculate(const InputParameter<DOFs, CustomVector>& inp, Trajectory<DOFs, CustomVector>& traj, double delta_time, bool& was_interrupted) {
+        Result result = calculate_attempt<throw_error>(inp, traj, delta_time, was_interrupted);
+        if (!was_interrupted && (result == Result::ErrorExecutionTimeCalculation || result == Result::ErrorSynchronizationCalculation)) {
+            auto inp_retry = inp;
+            for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+                if (!inp_retry.enabled[dof]) {
+                    continue;
+                }
+                const double v_min = inp_retry.min_velocity ? inp_retry.min_velocity.value()[dof] : -inp_retry.max_velocity[dof];
+                const double a_min = inp_retry.min_acceleration ? inp_retry.min_acceleration.value()[dof] : -inp_retry.max_acceleration[dof];
+                const double step_v = 8.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(inp_retry.current_velocity[dof]));
+                const double step_a = 8.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(inp_retry.current_acceleration[dof]));
+                const double v_center = 0.5 * (inp_retry.max_velocity[dof] + v_min);
+                const double a_center = 0.5 * (inp_retry.max_acceleration[dof] + a_min);
+                inp_retry.current_velocity[dof] += std::clamp(v_center - inp_retry.current_velocity[dof], -step_v, step_v);
+                inp_retry.current_acceleration[dof] += std::clamp(a_center - inp_retry.current_acceleration[dof], -step_a, step_a);
+
+                // Target states on a family-selection boundary (e.g. target
+                // acceleration exactly at a profile switch) degenerate the
+                // same way; nudge them by the same infinitesimal amount.
+                const double vf_center = 0.5 * (inp_retry.max_velocity[dof] + v_min);
+                const double af_center = 0.5 * (inp_retry.max_acceleration[dof] + a_min);
+                inp_retry.target_velocity[dof] += std::clamp(vf_center - inp_retry.target_velocity[dof], -step_v, step_v);
+                inp_retry.target_acceleration[dof] += std::clamp(af_center - inp_retry.target_acceleration[dof], -step_a, step_a);
+            }
+            result = calculate_attempt<throw_error>(inp_retry, traj, delta_time, was_interrupted);
+        }
+        return result;
+    }
     //! Continue the trajectory calculation
     template<bool throw_error>
     Result continue_calculation(const InputParameter<DOFs, CustomVector>&, Trajectory<DOFs, CustomVector>&, double, bool&) {

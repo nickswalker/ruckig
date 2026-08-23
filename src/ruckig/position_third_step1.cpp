@@ -176,7 +176,10 @@ void PositionThirdOrderStep1::time_all_none_acc0_acc1(ProfileIter& profile, doub
     auto roots_acc1 = roots::solve_quart_monic(polynom_acc1);
 
     for (double t: roots_none) {
-        if (t < t_min_none || t > t_max_none) {
+        // Relax the interval bound by a relative epsilon: exactly-representable
+        // boundary inputs (upstream issue #141) produce roots a few ULP outside
+        // the interval; such candidates are still verified by check() below.
+        if (t < t_min_none || t > t_max_none + 8 * DBL_EPSILON * std::max(1.0, std::abs(t_max_none))) {
             continue;
         }
 
@@ -207,7 +210,10 @@ void PositionThirdOrderStep1::time_all_none_acc0_acc1(ProfileIter& profile, doub
     }
 
     for (double t: roots_acc0) {
-        if (t < t_min_acc0 || t > t_max_acc0) {
+        // Relax the interval bound by a relative epsilon: exactly-representable
+        // boundary inputs (upstream issue #141) produce roots a few ULP outside
+        // the interval; such candidates are still verified by check() below.
+        if (t < t_min_acc0 || t > t_max_acc0 + 8 * DBL_EPSILON * std::max(1.0, std::abs(t_max_acc0))) {
             continue;
         }
 
@@ -237,7 +243,10 @@ void PositionThirdOrderStep1::time_all_none_acc0_acc1(ProfileIter& profile, doub
     }
 
     for (double t: roots_acc1) {
-        if (t < t_min_acc1 || t > t_max_acc1) {
+        // Relax the interval bound by a relative epsilon: exactly-representable
+        // boundary inputs (upstream issue #141) produce roots a few ULP outside
+        // the interval; such candidates are still verified by check() below.
+        if (t < t_min_acc1 || t > t_max_acc1 + 8 * DBL_EPSILON * std::max(1.0, std::abs(t_max_acc1))) {
             continue;
         }
 
