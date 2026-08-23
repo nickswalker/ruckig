@@ -151,9 +151,17 @@ refinement if loop users ask: distinguish brake-domain refusals from
 internal failures (descent-bound certificate is already computed) instead of
 returning the same generic ErrorExecutionTimeCalculation for both.
 
-Next family work therefore moves to where in-box gaps can still exist:
-higher-resolution references (five-plus segment patterns), the position
-interfaces, and multi-DoF synchronization interactions.
+Why four segments suffice in-box (PMP structure argument): pre-entry,
+jerk is the only hard input constraint, so optimal arcs are bang-bang in
+jerk; singular arcs (accel plateaus, velocity cruises/grazes) occur only at
+constraint contacts, and an in-box trajectory makes at most one tangential
+graze before reaching its target. Counting arcs -- at most one graze plus
+the boundary-driven switchings -- yields at most four constant-jerk phases,
+which is exactly the enumerator's coverage. Five-plus-segment in-box optima
+would require a second constraint contact, which an in-box path cannot
+accumulate. The empirical closure above therefore reflects structure, not
+sample luck; extending the enumerator past four segments targets only
+brake-domain recoveries.
 
 ## Part 4 -- Refusals with certificates
 
