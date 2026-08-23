@@ -39,6 +39,7 @@ private:
 
     StandardVector<ControlInterface, DOFs> inp_per_dof_control_interface;
     StandardVector<Synchronization, DOFs> inp_per_dof_synchronization;
+    StandardVector<bool, DOFs> inp_enabled;
 
     //! Is the trajectory (in principle) phase synchronizable?
     bool is_input_collinear(const InputParameter<DOFs, CustomVector>& inp, Profile::Direction limiting_direction, size_t limiting_dof) {
@@ -134,6 +135,18 @@ private:
                 continue;
             }
 
+            if (!inp_enabled[dof]) {
+                // A disabled DoF must never become the limiting DoF (its
+                // block holds no profile). Zero candidates sort first and
+                // the scan starts at the largest t_min, so they are only
+                // reached in the trivial all-zero case; the limiting write
+                // below keeps their held profile intact.
+                possible_t_syncs[dof] = 0.0;
+                possible_t_syncs[degrees_of_freedom + dof] = std::numeric_limits<double>::infinity();
+                possible_t_syncs[2 * degrees_of_freedom + dof] = std::numeric_limits<double>::infinity();
+                continue;
+            }
+
             possible_t_syncs[dof] = blocks[dof].t_min;
             possible_t_syncs[degrees_of_freedom + dof] = blocks[dof].a ? blocks[dof].a->right : std::numeric_limits<double>::infinity();
             possible_t_syncs[2 * degrees_of_freedom + dof] = blocks[dof].b ? blocks[dof].b->right : std::numeric_limits<double>::infinity();
@@ -185,16 +198,18 @@ private:
 
             const auto div = std::div(static_cast<long>(*i), static_cast<long>(degrees_of_freedom));
             limiting_dof = div.rem;
-            switch (div.quot) {
-                case 0: {
-                    profiles[limiting_dof.value()] = blocks[limiting_dof.value()].p_min;
-                } break;
-                case 1: {
-                    profiles[limiting_dof.value()] = blocks[limiting_dof.value()].a->profile;
-                } break;
-                case 2: {
-                    profiles[limiting_dof.value()] = blocks[limiting_dof.value()].b->profile;
-                } break;
+            if (inp_enabled[limiting_dof.value()]) {
+                switch (div.quot) {
+                    case 0: {
+                        profiles[limiting_dof.value()] = blocks[limiting_dof.value()].p_min;
+                    } break;
+                    case 1: {
+                        profiles[limiting_dof.value()] = blocks[limiting_dof.value()].a->profile;
+                    } break;
+                    case 2: {
+                        profiles[limiting_dof.value()] = blocks[limiting_dof.value()].b->profile;
+                    } break;
+                }
             }
             return true;
         }
@@ -215,15 +230,16 @@ public:
         inp_min_acceleration.resize(dofs);
         inp_per_dof_control_interface.resize(dofs);
         inp_per_dof_synchronization.resize(dofs);
+        inp_enabled.resize(dofs);
         new_phase_control.resize(dofs);
         pd.resize(dofs);
         possible_t_syncs.resize(3*dofs+1);
         idx.resize(3*dofs+1);
     }
 
-    //! Calculate the time-optimal waypoint-based trajectory
+    //! Single solve attempt (see calculate for the degeneracy retry)
     template<bool throw_error>
-    Result calculate(const InputParameter<DOFs, CustomVector>& inp, Trajectory<DOFs, CustomVector>& traj, double delta_time, bool& was_interrupted) {
+    Result calculate_attempt(const InputParameter<DOFs, CustomVector>& inp, Trajectory<DOFs, CustomVector>& traj, double delta_time, bool& was_interrupted) {
         was_interrupted = false;
 #if defined WITH_CLOUD_CLIENT
         traj.resize(0);
@@ -236,7 +252,7 @@ public:
             inp_min_acceleration[dof] = inp.min_acceleration ? inp.min_acceleration.value()[dof] : -inp.max_acceleration[dof];
             inp_per_dof_control_interface[dof] = inp.per_dof_control_interface ? inp.per_dof_control_interface.value()[dof] : inp.control_interface;
             inp_per_dof_synchronization[dof] = inp.per_dof_synchronization ? inp.per_dof_synchronization.value()[dof] : inp.synchronization;
-
+            inp_enabled[dof] = inp.enabled[dof];
             if (!inp.enabled[dof]) {
                 p.p.back() = inp.current_position[dof];
                 p.v.back() = inp.current_velocity[dof];
@@ -252,23 +268,23 @@ public:
             switch (inp_per_dof_control_interface[dof]) {
                 case ControlInterface::Position: {
                     if (!std::isinf(inp.max_jerk[dof])) {
-                        p.brake.get_position_brake_trajectory(inp.current_velocity[dof], inp.current_acceleration[dof], inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]);
+                        p.brake.get_position_brake_trajectory(cur_v, cur_a, inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]);
                         // p.accel.get_position_brake_trajectory(inp.target_velocity[dof], inp.target_acceleration[dof], inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]);
                     } else if (!std::isinf(inp.max_acceleration[dof])) {
-                        p.brake.get_second_order_position_brake_trajectory(inp.current_velocity[dof], inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]);
-                        // p.accel.get_second_order_position_brake_trajectory(inp.target_velocity[dof], inp.target_acceleration[dof], inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]);
+                        p.brake.get_second_order_position_brake_trajectory(cur_v, inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]);
+                        // p.accel.get_second_order_position_brake_trajectory(inp.target_velocity[dof], inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]);
                     }
-                    p.set_boundary(inp.current_position[dof], inp.current_velocity[dof], inp.current_acceleration[dof], inp.target_position[dof], inp.target_velocity[dof], inp.target_acceleration[dof]);
+                    p.set_boundary(inp.current_position[dof], cur_v, cur_a, inp.target_position[dof], inp.target_velocity[dof], inp.target_acceleration[dof]);
                 } break;
                 case ControlInterface::Velocity: {
                     if (!std::isinf(inp.max_jerk[dof])) {
-                        p.brake.get_velocity_brake_trajectory(inp.current_acceleration[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]);
+                        p.brake.get_velocity_brake_trajectory(cur_a, inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]);
                         // p.accel.get_velocity_brake_trajectory(inp.target_acceleration[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]);
                     } else {
                         p.brake.get_second_order_velocity_brake_trajectory();
                         // p.accel.get_second_order_velocity_brake_trajectory();
                     }
-                    p.set_boundary_for_velocity(inp.current_position[dof], inp.current_velocity[dof], inp.current_acceleration[dof], inp.target_velocity[dof], inp.target_acceleration[dof]);
+                    p.set_boundary_for_velocity(inp.current_position[dof], cur_v, cur_a, inp.target_velocity[dof], inp.target_acceleration[dof]);
                 } break;
             }
 
@@ -378,8 +394,13 @@ public:
         }
 
         if (traj.duration == 0.0) {
-            // Copy all profiles for end state
+            // Copy all profiles for end state. Disabled DoFs never ran Step 1
+            // (their blocks are unset); keep the held current-state profile
+            // assigned above instead of copying indeterminate data.
             for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+                if (!inp.enabled[dof]) {
+                    continue;
+                }
                 traj.profiles[0][dof] = blocks[dof].p_min;
             }
             return Result::Working;
@@ -516,6 +537,7 @@ public:
             }
             // std::cout << dof << " profile step2: " << p.to_string() << std::endl;
         }
+
 
         return Result::Working;
     }
