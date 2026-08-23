@@ -281,6 +281,13 @@ public:
                     return false;
                 }
 
+
+                if (std::isinf(max_acceleration[dof]) && std::isinf(max_jerk[dof])) {
+                    if constexpr (throw_validation_error) {
+                        throw RuckigError("first-order velocity control (both acceleration and jerk limits infinite) is not supported.");
+                    }
+                    return false;
+                }
                 if (check_current_state_within_limits) {
                     if (v0 > vMax) {
                         if constexpr (throw_validation_error) {
