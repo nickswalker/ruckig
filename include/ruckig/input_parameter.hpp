@@ -400,6 +400,29 @@ public:
             return false;
         }
 
+        bool any_enabled = false;
+        for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+            if (enabled[dof]) {
+                any_enabled = true;
+                break;
+            }
+        }
+        if (!any_enabled && degrees_of_freedom > 0) {
+            // Every DoF disabled: nothing can move. Reject requests that
+            // imply motion instead of silently reporting success without it.
+            for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+                const auto iface = per_dof_control_interface ? per_dof_control_interface.value()[dof] : control_interface;
+                const bool requests_motion = (iface == ControlInterface::Position)
+                    ? (target_position[dof] != current_position[dof])
+                    : (target_velocity[dof] != current_velocity[dof]);
+                if (requests_motion) {
+                    if constexpr (throw_validation_error) {
+                        throw RuckigError("DoF " + std::to_string(dof) + " requests motion while all degrees of freedom are disabled.");
+                    }
+                    return false;
+                }
+            }
+        }
         if (!intermediate_positions.empty() && control_interface == ControlInterface::Position) {
             if (minimum_duration || duration_discretization != DurationDiscretization::Continuous) {
                 if constexpr (throw_validation_error) {
