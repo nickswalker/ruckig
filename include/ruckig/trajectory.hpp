@@ -140,6 +140,11 @@ class Trajectory {
 public:
     size_t degrees_of_freedom;
 
+    //! Read access to the first section's per-DoF profiles (test tooling).
+    const auto& get_first_profiles() const {
+        return profiles[0];
+    }
+
     template<size_t D = DOFs, typename std::enable_if<(D >= 1), int>::type = 0>
     Trajectory(): degrees_of_freedom(DOFs) {
 #if defined WITH_CLOUD_CLIENT

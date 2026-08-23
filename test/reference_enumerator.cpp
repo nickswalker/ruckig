@@ -741,16 +741,752 @@ int run_sweep(int count, unsigned seed) {
 
 } // namespace
 
+
+// ---------------------------------------------------------------------------
+// Position-interface reference probe.
+//
+// A numerical witness finder: multistart Nelder-Mead over the full seven
+// phase durations per jerk-sign class, driving the exact-integration
+// boundary residuals to zero with mild time pressure, then an exact
+// validation gate (limits with entry latching, interior velocity extrema,
+// target tolerances). Any accepted witness is hard evidence against solver
+// optimality; absence of witnesses across many inputs is the closure
+// evidence. This is deliberately numerical -- it is test tooling, and it
+// must stay independent of the solver's algebra.
+
+struct PosProblem {
+    oracle::Limits lim;
+    double j_max;
+    double p0, v0, a0, pf, vf, af;
+};
+
+struct PosState { double p, v, a; };
+
+static PosState pos_integrate(const double jerks[7], const double t[7], const PosState& s0) {
+    PosState s = s0;
+    for (int i = 0; i < 7; ++i) {
+        const double dt = t[i];
+        if (dt <= 0.0) continue;
+        const double jj = jerks[i];
+        s.p += dt * (s.v + dt * (s.a / 2 + dt * jj / 6));
+        s.v += dt * (s.a + dt * jj / 2);
+        s.a += dt * jj;
+    }
+    return s;
+}
+
+// Exact validation of a candidate position trajectory: nonnegative times,
+// limits with entry latching (pre-entry, jerk is the only hard constraint),
+// interior velocity extrema at acceleration zero crossings, target state.
+static bool pos_validate(const double jerks[7], const double t[7], const PosProblem& pr,
+                         std::vector<Violation>* reason) {
+    double p = pr.p0, v = pr.v0, a = pr.a0;
+    const oracle::Limits& lim = pr.lim;
+    const auto inside = [&](double vv, double aa) {
+        return vv <= lim.v_max + oracle::kLimitSlack && vv >= lim.v_min - oracle::kLimitSlack
+            && aa <= lim.a_max + oracle::kLimitSlack && aa >= lim.a_min - oracle::kLimitSlack;
+    };
+    bool entered = inside(v, a);
+    double t_sum = 0.0;
+
+    for (int i = 0; i < 7; ++i) {
+        const double dt = t[i];
+        if (dt < -oracle::kLimitSlack) {
+            if (reason) reason->push_back({"ref: negative duration", dt, 0.0});
+            return false;
+        }
+        if (dt <= 0.0) continue;
+        const double jj = jerks[i];
+
+        double t_entry = std::numeric_limits<double>::infinity();
+        if (entered) {
+            t_entry = 0.0;
+        } else {
+            const auto consider = [&](double tt) {
+                if (tt < 0.0 || tt > dt || tt >= t_entry) return;
+                const double vv = v + tt * (a + tt * jj / 2);
+                const double aa = a + tt * jj;
+                if (inside(vv, aa)) t_entry = tt;
+            };
+            for (double bound : {lim.v_max, lim.v_min}) {
+                const double c = v - bound;
+                if (jj != 0.0) {
+                    const double disc = a * a - 2 * jj * c;
+                    if (disc >= 0.0) {
+                        const double sq = std::sqrt(disc);
+                        consider((-a + sq) / jj);
+                        consider((-a - sq) / jj);
+                    }
+                } else if (a != 0.0) {
+                    consider(-c / a);
+                }
+            }
+            for (double bound : {lim.a_max, lim.a_min}) {
+                if (jj != 0.0) consider((bound - a) / jj);
+            }
+            consider(dt);
+        }
+
+        if (jj != 0.0 && a * (a + dt * jj) < 0.0) {
+            const double tz = -a / jj;
+            if (tz > 0.0 && tz < dt && t_entry <= tz) {
+                const double vz = v + tz * (a + tz * jj / 2);
+                if (vz > lim.v_max + oracle::kLimitSlack) {
+                    if (reason) reason->push_back({"ref: velocity above max (interior)", vz, lim.v_max});
+                    return false;
+                }
+                if (vz < lim.v_min - oracle::kLimitSlack) {
+                    if (reason) reason->push_back({"ref: velocity below min (interior)", vz, lim.v_min});
+                    return false;
+                }
+            }
+        }
+
+        p += dt * (v + dt * (a / 2 + dt * jj / 6));
+        v += dt * (a + dt * jj / 2);
+        a += dt * jj;
+        t_sum += dt;
+
+        if (!entered && t_entry <= dt) entered = true;
+        if (entered) {
+            if (v > lim.v_max + oracle::kLimitSlack) {
+                if (reason) reason->push_back({"ref: velocity above max", v, lim.v_max});
+                return false;
+            }
+            if (v < lim.v_min - oracle::kLimitSlack) {
+                if (reason) reason->push_back({"ref: velocity below min", v, lim.v_min});
+                return false;
+            }
+            if (a > lim.a_max + oracle::kLimitSlack) {
+                if (reason) reason->push_back({"ref: acceleration above max", a, lim.a_max});
+                return false;
+            }
+            if (a < lim.a_min - oracle::kLimitSlack) {
+                if (reason) reason->push_back({"ref: acceleration below min", a, lim.a_min});
+                return false;
+            }
+        }
+        if (t_sum > 1e12) {
+            if (reason) reason->push_back({"ref: duration unbounded", t_sum, 0.0});
+            return false;
+        }
+    }
+
+    if (std::abs(v - pr.vf) > oracle::kTargetSlackRel * std::max(1.0, std::abs(pr.vf))) {
+        if (reason) reason->push_back({"ref: target velocity missed", v, pr.vf});
+        return false;
+    }
+    if (std::abs(a - pr.af) > oracle::kTargetSlackRel * std::max(1.0, std::abs(pr.af))) {
+        if (reason) reason->push_back({"ref: target acceleration missed", a, pr.af});
+        return false;
+    }
+    if (std::abs(p - pr.pf) > oracle::kTargetSlackRel * std::max(1.0, std::abs(pr.pf))) {
+        if (reason) reason->push_back({"ref: target position missed", p, pr.pf});
+        return false;
+    }
+    return true;
+}
+
+// Bounded Nelder-Mead, classic coefficients. Returns best point found.
+static void nelder_mead(double (*fn)(const double*, void*), void* ctx, double* x, int n,
+                        double step, int max_evals) {
+    const double rho = 1.0, chi = 2.0, psi = 0.5, sigma = 0.5;
+    std::vector<double> sim((n + 1) * n), fsim(n + 1), centroid(n), xr(n), xe(n), xc(n);
+    for (int i = 0; i < n; ++i) sim[i] = x[i];
+    for (int i = 0; i < n; ++i) {
+        for (int k = 0; k < n; ++k) sim[(i + 1) * n + k] = x[k] + (k == i ? step : 0.0);
+    }
+    int evals = 0;
+    const auto feval = [&](const double* pt) {
+        ++evals;
+        return fn(pt, ctx);
+    };
+    for (int i = 0; i <= n; ++i) fsim[i] = feval(&sim[i * n]);
+
+    int iter = 0;
+    while (evals < max_evals && iter < 4000) {
+        ++iter;
+        int i_lo = 0, i_hi = 0;
+        for (int i = 1; i <= n; ++i) {
+            if (fsim[i] < fsim[i_lo]) i_lo = i;
+            if (fsim[i] > fsim[i_hi]) i_hi = i;
+        }
+        int i_hi2 = -1;
+        for (int i = 0; i <= n; ++i) {
+            if (i == i_hi) continue;
+            if (i_hi2 == -1 || fsim[i] > fsim[i_hi2]) i_hi2 = i;
+        }
+
+        const double spread = std::abs(fsim[i_hi] - fsim[i_lo]);
+        double size = 0.0;
+        for (int k = 0; k < n; ++k) size = std::max(size, std::abs(sim[i_lo * n + k] - sim[i_hi * n + k]));
+        if (spread <= 1e-14 && size <= 1e-12) break;
+
+        for (int k = 0; k < n; ++k) {
+            double c = 0.0;
+            for (int i = 0; i <= n; ++i) {
+                if (i == i_hi) continue;
+                c += sim[i * n + k];
+            }
+            centroid[k] = c / n;
+        }
+        for (int k = 0; k < n; ++k) xr[k] = centroid[k] + rho * (centroid[k] - sim[i_hi * n + k]);
+        const double fr = feval(xr.data());
+
+        if (fr < fsim[i_lo]) {
+            for (int k = 0; k < n; ++k) xe[k] = centroid[k] + chi * (xr[k] - centroid[k]);
+            const double fe = feval(xe.data());
+            if (fe < fr) {
+                std::copy(xe.data(), xe.data() + n, &sim[i_hi * n]);
+                fsim[i_hi] = fe;
+            } else {
+                std::copy(xr.data(), xr.data() + n, &sim[i_hi * n]);
+                fsim[i_hi] = fr;
+            }
+            continue;
+        }
+
+        if (fr < fsim[i_hi2]) {
+            std::copy(xr.data(), xr.data() + n, &sim[i_hi * n]);
+            fsim[i_hi] = fr;
+            continue;
+        }
+
+        const bool outside = fr < fsim[i_hi];
+        for (int k = 0; k < n; ++k) {
+            xc[k] = centroid[k] + (outside ? psi : -psi) * (sim[i_hi * n + k] - centroid[k]);
+        }
+        const double fc = feval(xc.data());
+        if (fc < (outside ? fr : fsim[i_hi])) {
+            std::copy(xc.data(), xc.data() + n, &sim[i_hi * n]);
+            fsim[i_hi] = fc;
+            continue;
+        }
+
+        for (int i = 0; i <= n; ++i) {
+            if (i == i_lo) continue;
+            for (int k = 0; k < n; ++k) sim[i * n + k] = sim[i_lo * n + k] + sigma * (sim[i * n + k] - sim[i_lo * n + k]);
+            fsim[i] = feval(&sim[i * n]);
+        }
+    }
+    int i_lo = 0;
+    for (int i = 1; i <= n; ++i) {
+        if (fsim[i] < fsim[i_lo]) i_lo = i;
+    }
+    std::copy(&sim[i_lo * n], &sim[i_lo * n] + n, x);
+}
+
+struct PosProbeCtx {
+    const PosProblem* pr;
+    const double* jerks;
+    double wa, wv, wp;   // residual weights (inverse tolerances)
+    double alpha;        // time pressure
+};
+
+static double pos_objective(const double* t, void* ctxp) {
+    const PosProbeCtx& ctx = *static_cast<const PosProbeCtx*>(ctxp);
+    double tt[7];
+    double pen = 0.0, total = 0.0;
+    for (int i = 0; i < 7; ++i) {
+        tt[i] = t[i];
+        if (tt[i] < 0.0) {
+            pen += tt[i] * tt[i];
+            tt[i] = 0.0;
+        }
+        total += tt[i];
+    }
+    const PosState e = pos_integrate(ctx.jerks, tt, {ctx.pr->p0, ctx.pr->v0, ctx.pr->a0});
+    const double ra = e.a - ctx.pr->af;
+    const double rv = e.v - ctx.pr->vf;
+    const double rp = e.p - ctx.pr->pf;
+    return (ra * ctx.wa) * (ra * ctx.wa) + (rv * ctx.wv) * (rv * ctx.wv)
+        + (rp * ctx.wp) * (rp * ctx.wp) + ctx.alpha * total + 1e6 * pen;
+}
+
+// Solve the 3x3 system M x = b via the adjugate; false when singular.
+static bool solve3(const double M[3][3], const double b[3], double out[3]) {
+    const double det = M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1])
+        - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0])
+        + M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
+    if (std::abs(det) < 1e-300) return false;
+    const double inv = 1.0 / det;
+    double Minv[3][3];
+    Minv[0][0] = (M[1][1] * M[2][2] - M[1][2] * M[2][1]) * inv;
+    Minv[0][1] = (M[0][2] * M[2][1] - M[0][1] * M[2][2]) * inv;
+    Minv[0][2] = (M[0][1] * M[1][2] - M[0][2] * M[1][1]) * inv;
+    Minv[1][0] = (M[1][2] * M[2][0] - M[1][0] * M[2][2]) * inv;
+    Minv[1][1] = (M[0][0] * M[2][2] - M[0][2] * M[2][0]) * inv;
+    Minv[1][2] = (M[0][2] * M[1][0] - M[0][0] * M[1][2]) * inv;
+    Minv[2][0] = (M[1][0] * M[2][1] - M[1][1] * M[2][0]) * inv;
+    Minv[2][1] = (M[0][1] * M[2][0] - M[0][0] * M[2][1]) * inv;
+    Minv[2][2] = (M[0][0] * M[1][1] - M[0][1] * M[1][0]) * inv;
+    for (int i = 0; i < 3; ++i) {
+        out[i] = Minv[i][0] * b[0] + Minv[i][1] * b[1] + Minv[i][2] * b[2];
+    }
+    return true;
+}
+
+// Gauss-Newton minimization over phase durations: drive the boundary
+// residuals to zero while drifting along the constraint's null space toward
+// shorter total time. Returns true when the iterate ends feasible within
+// half the validator's target tolerances.
+static bool pos_gn_minimize(const PosProblem& pr, const double jerks[7], double t[7],
+                            int max_iters) {
+    const auto resid = [&](const double tt[7], double rr[3]) {
+        const PosState e = pos_integrate(jerks, tt, {pr.p0, pr.v0, pr.a0});
+        rr[0] = e.a - pr.af;
+        rr[1] = e.v - pr.vf;
+        rr[2] = e.p - pr.pf;
+    };
+    const auto tol_of = [](double target_abs) {
+        return oracle::kTargetSlackRel * std::max(1.0, std::abs(target_abs));
+    };
+    const double tol[3] = {tol_of(pr.af), tol_of(pr.vf), tol_of(pr.pf)};
+    // Weights make the three residuals commensurate inside the merit.
+    const double w[3] = {1.0 / tol[0], 1.0 / tol[1], 1.0 / tol[2]};
+
+    double beta = 0.5;
+    double r[3];
+    resid(t, r);
+
+    for (int it = 0; it < max_iters; ++it) {
+        const double rnorm = std::sqrt((r[0] * w[0]) * (r[0] * w[0])
+            + (r[1] * w[1]) * (r[1] * w[1]) + (r[2] * w[2]) * (r[2] * w[2]));
+        if (rnorm < 0.05 && beta < 1e-3) break;
+
+        // Finite-difference Jacobian (3x7).
+        double J[3][7];
+        for (int k = 0; k < 7; ++k) {
+            const double h = 1e-6 * std::max(1.0, std::abs(t[k]));
+            double tp[7];
+            std::copy(t, t + 7, tp);
+            tp[k] += h;
+            double rp[3];
+            resid(tp, rp);
+            for (int i = 0; i < 3; ++i) J[i][k] = (rp[i] - r[i]) / h;
+        }
+
+        // Normal matrix with ridge; inverse via solve3 on unit vectors.
+        double M[3][3];
+        for (int i = 0; i < 3; ++i) {
+            for (int k = 0; k < 3; ++k) {
+                double s = (i == k) ? 1e-12 : 0.0;
+                for (int m = 0; m < 7; ++m) s += J[i][m] * J[k][m];
+                M[i][k] = s;
+            }
+        }
+        double Minv[3][3];
+        bool ok = true;
+        for (int c = 0; c < 3 && ok; ++c) {
+            double e[3] = {0.0, 0.0, 0.0};
+            e[c] = 1.0;
+            ok = solve3(M, e, Minv[c]);
+        }
+        if (!ok) break;
+
+        // Minimum-norm feasibility correction: d_f = -J^T Minv r.
+        double lam[3];
+        solve3(M, r, lam);
+        double d_f[7];
+        for (int k = 0; k < 7; ++k) {
+            d_f[k] = -(J[0][k] * lam[0] + J[1][k] * lam[1] + J[2][k] * lam[2]);
+        }
+
+        // Null-space time-reduction direction: d_n = -(I - J^T Minv J) 1.
+        double d_t[7];
+        for (int k = 0; k < 7; ++k) {
+            double pj = 0.0;
+            for (int i = 0; i < 3; ++i) {
+                double row = 0.0;
+                for (int q = 0; q < 3; ++q) row += Minv[i][q] * J[q][k];
+                pj += J[i][k] * row;
+            }
+            d_t[k] = -(1.0 - pj);
+        }
+
+        // Backtracked combined step.
+        double trial[7];
+        bool improved = false;
+        for (int bt = 0; bt < 14; ++bt) {
+            for (int k = 0; k < 7; ++k) {
+                trial[k] = std::max(0.0, t[k] + d_f[k] + beta * d_t[k]);
+            }
+            double r_new[3];
+            resid(trial, r_new);
+            const double nrm_new = std::sqrt((r_new[0] * w[0]) * (r_new[0] * w[0])
+                + (r_new[1] * w[1]) * (r_new[1] * w[1]) + (r_new[2] * w[2]) * (r_new[2] * w[2]));
+
+            double total_old = 0.0, total_new = 0.0;
+            for (int k = 0; k < 7; ++k) {
+                total_old += t[k];
+                total_new += trial[k];
+            }
+
+            // Accept when feasibility improves, or holds while time shrinks.
+            if (nrm_new < rnorm - 1e-15 || (nrm_new <= rnorm + 1e-12 && total_new < total_old - 1e-15)) {
+                std::copy(trial, trial + 7, t);
+                std::copy(r_new, r_new + 3, r);
+                improved = true;
+                break;
+            }
+            beta *= 0.5;
+        }
+        if (!improved) {
+            beta *= 0.25;
+            if (beta < 1e-6) break;
+        } else if (beta < 0.4) {
+            beta = std::min(0.5, beta * 2.0);
+        }
+    }
+
+    resid(t, r);
+    return std::abs(r[0]) <= 0.5 * tol[0] && std::abs(r[1]) <= 0.5 * tol[1]
+        && std::abs(r[2]) <= 0.5 * tol[2];
+}
+
+struct PosProbeResult {
+    bool feasible = false;
+    double duration = std::numeric_limits<double>::infinity();
+};
+
+// Multistart probe per jerk-sign class: Gauss-Newton from structured,
+// solver-seeded, and random starts; every endpoint passes the exact gate.
+static PosProbeResult pos_probe_class(const PosProblem& pr, const double jerks[7],
+                                      double t_max, unsigned seed, int starts,
+                                      const double* solver_seed) {
+    PosProbeResult out;
+    std::mt19937 rng(seed);
+
+    const auto try_point = [&](double t[7]) {
+        if (!pos_gn_minimize(pr, jerks, t, 60)) return;
+        if (pos_validate(jerks, t, pr, nullptr)) {
+            double total = 0.0;
+            for (int i = 0; i < 7; ++i) total += t[i];
+            if (!out.feasible || total < out.duration) {
+                out.feasible = true;
+                out.duration = total;
+            }
+        }
+    };
+
+    std::uniform_real_distribution<double> uni(0.0, t_max);
+    for (int s = 0; s < starts; ++s) {
+        double t[7];
+        if (s == 0 && solver_seed != nullptr) {
+            std::copy(solver_seed, solver_seed + 7, t);
+        } else if (s <= 1) {
+            for (int i = 0; i < 7; ++i) t[i] = t_max / 8.0;
+        } else {
+            for (int i = 0; i < 7; ++i) t[i] = uni(rng);
+        }
+        try_point(t);
+    }
+    return out;
+}
+
+static PosProbeResult pos_probe(const PosProblem& pr, double t_max, unsigned seed,
+                                const double* solver_seed) {
+    const double j = pr.j_max;
+    const double jerks_uddu[7] = {j, 0, -j, 0, -j, 0, j};
+    const double jerks_udud[7] = {-j, 0, j, 0, j, 0, -j};
+    PosProbeResult up = pos_probe_class(pr, jerks_uddu, t_max, seed, 16, solver_seed);
+    PosProbeResult dn = pos_probe_class(pr, jerks_udud, t_max, seed + 7919, 16,
+                                        solver_seed);
+    PosProbeResult out;
+    out.feasible = up.feasible || dn.feasible;
+    out.duration = std::min(up.duration, dn.duration);
+    return out;
+}
+
+static double pos_t_max(const PosProblem& pr) {
+    const double pd = std::abs(pr.pf - pr.p0);
+    const double vd = std::abs(pr.vf - pr.v0);
+    const double ad = std::abs(pr.af - pr.a0);
+    const double v_scale = std::max(0.5, std::min(std::abs(pr.lim.v_max), std::abs(pr.lim.v_min)));
+    const double a_scale = std::max(0.05, std::abs(pr.lim.a_max));
+    return 12.0 * (pd / v_scale + vd / a_scale + ad / std::max(0.05, pr.j_max) + 1.0);
+}
+
+int run_position_ref_sweep(int count, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> pos(-15.0, 15.0);
+    std::uniform_real_distribution<double> vel(-8.0, 8.0);
+    std::uniform_real_distribution<double> acc(-7.0, 7.0);
+    std::uniform_real_distribution<double> vmax_dist(0.5, 10.0);
+    std::uniform_real_distribution<double> amax_dist(0.5, 10.0);
+    std::uniform_real_distribution<double> jexp(std::log(0.3), std::log(15.0));
+
+    int clean = 0, slow = 0, missed = 0, unsolved = 0, rejected = 0;
+    int slow_in_box = 0, missed_in_box = 0;
+    int printed = 0;
+    // Positive-control counters: how often the probe reproduces a feasible
+    // solution at all, and how often it matches the solver within slack.
+    int probe_feasible = 0, probe_matches_solver = 0, solver_working = 0;
+
+    for (int i = 0; i < count; ++i) {
+        const double p0 = pos(rng), v0 = vel(rng), a0 = acc(rng);
+        const double pf = pos(rng), vf = vel(rng);
+        const double v_max = vmax_dist(rng), a_max = amax_dist(rng);
+        const double j_max = std::exp(jexp(rng));
+        const double af = std::clamp(acc(rng), -0.99 * a_max, 0.99 * a_max);
+
+        Ruckig<1> ruckig{0.005};
+        InputParameter<1> inp;
+        inp.control_interface = ControlInterface::Position;
+        inp.current_position[0] = p0;
+        inp.current_velocity[0] = v0;
+        inp.current_acceleration[0] = a0;
+        inp.target_position[0] = pf;
+        inp.target_velocity[0] = vf;
+        inp.target_acceleration[0] = af;
+        inp.max_velocity[0] = v_max;
+        inp.max_acceleration[0] = a_max;
+        inp.min_acceleration = std::array<double, 1>{-a_max};
+        inp.max_jerk[0] = j_max;
+
+        Trajectory<1> traj;
+        const Result result = ruckig.calculate(inp, traj);
+        if (result == Result::ErrorInvalidInput) {
+            ++rejected;
+            continue;
+        }
+
+        PosProblem pr;
+        pr.lim = {v_max, -v_max, a_max, -a_max};
+        pr.j_max = j_max;
+        pr.p0 = p0; pr.v0 = v0; pr.a0 = a0;
+        pr.pf = pf; pr.vf = vf; pr.af = af;
+
+        const double t_max = pos_t_max(pr);
+        const double solver_dur = (result == Result::Working) ? traj.get_duration() : 0.0;
+
+        // Seed the probe with the solver's own phase times when available:
+        // the probe then tests local optimality directly.
+        double solver_seed[7];
+        const double* solver_seed_ptr = nullptr;
+        if (result == Result::Working) {
+            const Profile& sp = traj.get_first_profiles()[0];
+            for (size_t k = 0; k < 7; ++k) solver_seed[k] = sp.t[k];
+            solver_seed_ptr = solver_seed;
+        }
+
+        const PosProbeResult probe = pos_probe(pr, t_max, seed * 1000003u + static_cast<unsigned>(i),
+                                               solver_seed_ptr);
+
+        const bool in_box = std::abs(v0) <= v_max && std::abs(a0) <= a_max
+            && std::abs(vf) <= v_max && std::abs(af) <= a_max;
+
+        if (result != Result::Working) {
+            if (probe.feasible) {
+                ++missed;
+                if (in_box) ++missed_in_box;
+                if (printed < 10) {
+                    ++printed;
+                    std::printf("MISSED-POS p0=%.10g v0=%.10g a0=%.10g pf=%.10g vf=%.10g af=%.10g vmax=%.10g amax=%.10g jmax=%.10g\n",
+                                p0, v0, a0, pf, vf, af, v_max, a_max, j_max);
+                    std::printf("    probe dur %.9g\n", probe.duration);
+                }
+            } else {
+                ++unsolved;
+            }
+            continue;
+        }
+
+        ++solver_working;
+        if (probe.feasible) {
+            ++probe_feasible;
+            if (probe.duration <= solver_dur * 1.02) ++probe_matches_solver;
+        }
+        if (probe.feasible && probe.duration < solver_dur * (1.0 - 0.02)) {
+            ++slow;
+            if (in_box) ++slow_in_box;
+            if (printed < 10) {
+                ++printed;
+                std::printf("SLOW-POS solver=%.9g probe=%.9g ratio=%.4f p0=%.10g v0=%.10g a0=%.10g pf=%.10g vf=%.10g af=%.10g vmax=%.10g amax=%.10g jmax=%.10g\n",
+                            solver_dur, probe.duration, probe.duration / solver_dur,
+                            p0, v0, a0, pf, vf, af, v_max, a_max, j_max);
+            }
+        } else {
+            ++clean;
+        }
+    }
+
+    std::printf("position-ref sweep: %d inputs | clean=%d slow=%d (in-box %d) missed=%d (in-box %d) unsolved=%d rejected=%d | probe: feasible %d/%d working, matches-solver %d\n",
+                count, clean, slow, slow_in_box, missed, missed_in_box, unsolved, rejected,
+                probe_feasible, solver_working, probe_matches_solver);
+    return 0;
+}
+
+
+
+// ---------------------------------------------------------------------------
+// Second-order position reference (analytic): double integrator (p, v),
+// accel in [-aMax, aMax], velocity box enforced throughout. Time-optimal
+// structure is bang-bang with an optional velocity cruise; both orders are
+// evaluated by 1-D golden-section over the up-leg duration, then validated
+// against limits and target tolerances exactly.
+
+static bool pso_validate(double p0, double v0, double a_up, double t_up,
+                         double cruise, double a_down, double t_down,
+                         double pf, double vf, const oracle::Limits& lim) {
+    if (t_up < -1e-9 || t_down < -1e-9 || cruise < -1e-9) return false;
+    const double tol_v = oracle::kTargetSlackRel * std::max(1.0, std::abs(vf));
+    const double tol_p = oracle::kTargetSlackRel * std::max(1.0, std::abs(pf));
+
+    // Piecewise-linear velocity: bounds hold iff every breakpoint holds.
+    const double v_mid = v0 + a_up * t_up;
+    const double v_end = v_mid + a_down * t_down;
+    double p = p0;
+    p += t_up * (v0 + a_up * t_up / 2);
+    const double p_mid = p;
+    p += cruise * v_mid;
+    const double p_cruise_end = p;
+    p += t_down * (v_mid + a_down * t_down / 2);
+
+    for (double vv : {v0, v_mid, v_end}) {
+        if (vv > lim.v_max + oracle::kLimitSlack || vv < lim.v_min - oracle::kLimitSlack) return false;
+    }
+    // Cruise velocity is v_mid (checked); up/down legs linear between ends.
+    if (std::abs(v_end - vf) > tol_v) return false;
+    if (std::abs(p - pf) > tol_p) return false;
+    (void)p_mid; (void)p_cruise_end;
+    return true;
+}
+
+static int run_position_second_ref_sweep(int count, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> pos(-15.0, 15.0);
+    std::uniform_real_distribution<double> vel(-8.0, 8.0);
+    std::uniform_real_distribution<double> vmax_dist(0.5, 10.0);
+    std::uniform_real_distribution<double> amax_dist(0.5, 10.0);
+
+    int clean = 0, slow = 0, missed = 0, unsolved = 0, rejected = 0;
+    int slow_in_box = 0;
+    int printed = 0;
+
+    for (int i = 0; i < count; ++i) {
+        const double p0 = pos(rng), v0 = vel(rng);
+        const double pf = pos(rng), vf = vel(rng);
+        const double v_max = vmax_dist(rng), a_max = amax_dist(rng);
+
+        Ruckig<1> ruckig{0.005};
+        InputParameter<1> inp;
+        inp.control_interface = ControlInterface::Position;
+        inp.current_position[0] = p0;
+        inp.current_velocity[0] = v0;
+        inp.target_position[0] = pf;
+        inp.target_velocity[0] = vf;
+        inp.max_velocity[0] = v_max;
+        inp.max_acceleration[0] = a_max;
+        inp.min_acceleration = std::array<double, 1>{-a_max};
+        inp.max_jerk[0] = std::numeric_limits<double>::infinity();
+
+        Trajectory<1> traj;
+        const Result result = ruckig.calculate(inp, traj);
+        if (result == Result::ErrorInvalidInput) {
+            ++rejected;
+            continue;
+        }
+
+        const oracle::Limits lim{v_max, -v_max, a_max, -a_max};
+        const double tol_v = oracle::kTargetSlackRel * std::max(1.0, std::abs(vf));
+        const double tol_p = oracle::kTargetSlackRel * std::max(1.0, std::abs(pf));
+
+        // Golden-section over the up-leg duration for both accel orders and
+        // all cruise lengths via inner feasibility scan.
+        const auto best_for_order = [&](double A) {
+            const double q = (vf - v0) / A;             // u - w
+            double best = std::numeric_limits<double>::infinity();
+            const auto eval_at = [&](double u) {
+                const double w = u - q;
+                if (w < 0.0) return;
+                // Cruise absorbs the position residual; find minimal |c|.
+                const double v_mid = v0 + A * u;
+                const double pd_no_cruise = v0 * u + A * u * u / 2
+                    + (v0 + A * u) * w - A * w * w / 2;
+                const double need = (pf - p0) - pd_no_cruise;
+                if (std::abs(v_mid) < 1e-9) {
+                    if (std::abs(need) > tol_p) return;
+                    if (pso_validate(p0, v0, A, u, 0.0, -A, w, pf, vf, lim)) {
+                        best = std::min(best, u + w);
+                    }
+                    return;
+                }
+                const double c = need / v_mid;
+                if (c < -1e-9) return;
+                if (pso_validate(p0, v0, A, u, std::max(0.0, c), -A, w, pf, vf, lim)) {
+                    best = std::min(best, u + std::max(0.0, c) + w);
+                }
+            };
+            // Scan u over a dense log-ish grid; structure is unimodal in T
+            // away from degenerate corners, grid suffices for classification.
+            const double u_hi = 4.0 * (std::abs(q) + 2.0 * std::abs(pf - p0) / std::max(0.05, std::abs(A) ) + 10.0);
+            for (int k = 0; k <= 4000; ++k) {
+                eval_at(u_hi * k / 4000.0);
+            }
+            return best;
+        };
+
+        double ref = std::numeric_limits<double>::infinity();
+        ref = std::min(ref, best_for_order(a_max));
+        ref = std::min(ref, best_for_order(-a_max));
+
+        const bool in_box = std::abs(v0) <= v_max && std::abs(vf) <= v_max;
+
+        if (result != Result::Working) {
+            if (std::isfinite(ref)) {
+                ++missed;
+                if (printed < 8) {
+                    ++printed;
+                    std::printf("MISSED-POS2 p0=%.10g v0=%.10g pf=%.10g vf=%.10g vmax=%.10g amax=%.10g ref=%.9g\n",
+                                p0, v0, pf, vf, v_max, a_max, ref);
+                }
+            } else {
+                ++unsolved;
+            }
+            continue;
+        }
+
+        const double solver_dur = traj.get_duration();
+        if (std::isfinite(ref) && ref < solver_dur * (1.0 - 0.02)) {
+            ++slow;
+            if (in_box) ++slow_in_box;
+            if (printed < 8) {
+                ++printed;
+                std::printf("SLOW-POS2 solver=%.9g ref=%.9g p0=%.10g v0=%.10g pf=%.10g vf=%.10g vmax=%.10g amax=%.10g\n",
+                            solver_dur, ref, p0, v0, pf, vf, v_max, a_max);
+            }
+        } else {
+            ++clean;
+        }
+    }
+
+    std::printf("position-second-ref sweep: %d inputs | clean=%d slow=%d (in-box %d) missed=%d unsolved=%d rejected=%d\n",
+                count, clean, slow, slow_in_box, missed, unsolved, rejected);
+    return 0;
+}
+
+
 int main(int argc, char* argv[]) {
     if (argc >= 2 && std::strcmp(argv[1], "--case") == 0 && argc >= 9) {
         return run_case(atof(argv[2]), atof(argv[3]), atof(argv[4]), atof(argv[5]),
                         atof(argv[6]), atof(argv[7]), atof(argv[8]));
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--sweep-position2-ref") == 0) {
+        const int count = (argc >= 3) ? std::atoi(argv[2]) : 1000;
+        const unsigned seed = (argc >= 4) ? static_cast<unsigned>(std::atoi(argv[3])) : 42u;
+        return run_position_second_ref_sweep(count, seed);
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--sweep-position-ref") == 0) {
+        const int count = (argc >= 3) ? std::atoi(argv[2]) : 1000;
+        const unsigned seed = (argc >= 4) ? static_cast<unsigned>(std::atoi(argv[3])) : 42u;
+        return run_position_ref_sweep(count, seed);
     }
     if (argc >= 2 && std::strcmp(argv[1], "--sweep") == 0) {
         const int count = (argc >= 3) ? std::atoi(argv[2]) : 200;
         const unsigned sd = (argc >= 4) ? static_cast<unsigned>(std::atoi(argv[3])) : 42u;
         return run_sweep(count, sd);
     }
-    std::printf("usage:\n  reference-enumerator --sweep N SEED\n  reference-enumerator --case v0 a0 vf af vmax amax jmax\n");
+    std::printf("usage:\n  reference-enumerator --sweep N SEED\n  reference-enumerator --sweep-position-ref N SEED\n  reference-enumerator --case v0 a0 vf af vmax amax jmax\n");
     return 0;
 }

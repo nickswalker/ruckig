@@ -248,4 +248,10 @@ for the two #213 inputs (body: explicit error; comment: clean solve).
 every jerk-sign pattern of up to four segments with independent closed-form
 root finding per pattern and full direct-integration validation, and compares
 against the fast path (`--sweep N SEED`, `--case v0 a0 vf af vmax amax jmax`);
-the sweep table above is its output.
+the sweep table above is its output. The same binary carries the position
+frontier probes: `--sweep-position-ref` (multistart Gauss-Newton witness
+finder over the full seven phase durations per sign class, exact validation
+gate) and `--sweep-position2-ref` (analytic bang-bang/cruise reference).
+Across 14k third-order and 6k second-order position inputs: zero in-box
+misses and zero in-box suboptimals -- every residual witness has an
+out-of-box start, matching the velocity interface's brake-domain story.

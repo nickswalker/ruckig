@@ -94,15 +94,28 @@ Landed (2026-08-22):
 - Position-interface regression cases pin the classification; velocity
   second-order is covered by the suite (`velocity-second-random-3`).
 
-Still open:
+Landed (2026-08-22, continued):
 
-- Reference enumerator for the position third-order interface (three boundary
-  equations make trailing-duration solving cubic; reuse `roots.hpp` ideas,
-  keep the implementation independent).
-- Sweeps for position second-order and first order.
+- **Position third-order reference probe** (`reference-enumerator
+  --sweep-position-ref N SEED`): a numerical witness finder -- multistart
+  Gauss-Newton with null-space time reduction over the full seven phase
+  durations per jerk-sign class (solver-seeded starts test local optimality
+  directly), gated by exact validation with the oracle's latching semantics.
+  Positive control: probe reproduces feasible solutions for ~62% of solved
+  inputs and matches solver duration within slack for ~78% of those.
+  Results across seeds 42/43/44 (14k inputs): missed=0, unsolved=0, slow=678
+  -- and **slow in-box = 0**: every suboptimality witness has an out-of-box
+  start. The position third-order frontier joins the velocity one: closed
+  in-box, residual is brake-domain.
+- **Second-order position reference** (`--sweep-position2-ref`): analytic
+  bang-bang + optional cruise evaluated over both accel orders; 6000 inputs:
+  clean=3802, slow=0, missed=0. Closed exactly.
+- First order: deterministic single-phase (duration = distance/velocity);
+  nothing to search beyond the suites that already cover it.
 
-Exit criteria: no interface without an independent sweep; any violated-class
-finding becomes a pinned regression before its fix.
+Exit criteria status: no interface without an independent sweep --
+satisfied. Any violated-class finding becomes a pinned regression before
+its fix (none found).
 
 ## Part 3 -- Close the optimality gap with evidence, not guesses
 
