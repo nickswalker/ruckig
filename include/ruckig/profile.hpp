@@ -577,6 +577,32 @@ public:
     bool get_first_state_at_position(double pt, double& time, double time_after=0.0) const {
         double t_cum = 0.0;
 
+        // Brake pre-trajectory: runs before the main profile and is part of
+        // the trajectory time. Skipping it misses crossings that happen
+        // while braking back into the limits box.
+        if (brake.duration > 0.0) {
+            for (size_t i = 0; i < 2; ++i) {
+                if (brake.t[i] == 0.0) {
+                    continue;
+                }
+
+                if (std::abs(brake.p[i] - pt) < DBL_EPSILON && t_cum >= time_after) {
+                    time = t_cum;
+                    return true;
+                }
+
+                for (const double _t: roots::solve_cubic(brake.j[i]/6, brake.a[i]/2, brake.v[i], brake.p[i] - pt)) {
+                    if (0 < _t && time_after - t_cum <= _t && _t <= brake.t[i]) {
+                        time = _t + t_cum;
+                        return true;
+                    }
+                }
+
+                t_cum += brake.t[i];
+            }
+        }
+
+
         for (size_t i = 0; i < 7; ++i) {
             if (t[i] == 0.0) {
                 continue;
@@ -597,8 +623,8 @@ public:
             t_cum += t[i];
         }
 
-        if ((t[6] > 0.0 || t_sum.back() == 0.0) && std::abs(pf - pt) < 1e-9 && t_sum.back() >= time_after) {
-            time = t_sum.back();
+        if ((t[6] > 0.0 || t_sum.back() == 0.0) && std::abs(pf - pt) < 1e-9 && t_cum >= time_after) {
+            time = t_cum;
             return true;
         }
 
