@@ -260,6 +260,12 @@ public:
 
     //! Get the durations when the intermediate waypoints are reached
     Container<double> get_intermediate_durations() const {
+        // Exclude the final target arrival time -- only return
+        // the times at which intermediate waypoints are reached.
+        if (cumulative_times.size() <= 1) {
+            return {};
+        }
+        cumulative_times.pop_back();
         return cumulative_times;
     }
 
