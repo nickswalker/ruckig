@@ -44,8 +44,9 @@ limited by velocity, acceleration, and jerk constraints.";
         .value("Finished", Result::Finished)
         .value("Error", Result::Error)
         .value("ErrorInvalidInput", Result::ErrorInvalidInput)
+        .value("ErrorTrajectoryDuration", Result::ErrorTrajectoryDuration)
         .value("ErrorPositionalLimits", Result::ErrorPositionalLimits)
-        .value("ErrorExecutionTimeCalculation", Result::ErrorExecutionTimeCalculation)
+        .value("ErrorZeroLimits", Result::ErrorZeroLimits)
         .value("ErrorSynchronizationCalculation", Result::ErrorSynchronizationCalculation)
         .export_values();
 
