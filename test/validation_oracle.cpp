@@ -213,6 +213,110 @@ int run_sweep(int count, unsigned seed) {
     return flags;
 }
 
+// Position-interface violation hunt: same validator, position inputs. No
+// reference enumerator exists for this interface yet, so classification is
+// limited to clean / limit-violating / explicit-error / rejected-invalid.
+int run_position_sweep(int count, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> pos(-15.0, 15.0);
+    std::uniform_real_distribution<double> vel(-8.0, 8.0);
+    std::uniform_real_distribution<double> acc(-7.0, 7.0);
+    std::uniform_real_distribution<double> vmax_dist(0.5, 10.0);
+    std::uniform_real_distribution<double> amax_dist(0.5, 10.0);
+    std::uniform_real_distribution<double> jexp(std::log(0.3), std::log(15.0));
+
+    int flags = 0, rejected = 0, errored = 0;
+    int inevitable_count = 0;
+    int printed = 0;
+    for (int i = 0; i < count; ++i) {
+        Ruckig<1> ruckig {0.005};
+        InputParameter<1> inp;
+        inp.control_interface = ControlInterface::Position;
+        inp.synchronization = Synchronization::None;
+        const double p0 = pos(rng), v0 = vel(rng), a0 = acc(rng);
+        const double pf = pos(rng), vf = vel(rng);
+        const double v_max = vmax_dist(rng), a_max = amax_dist(rng);
+        const double j_max = std::exp(jexp(rng));
+        const double af = std::clamp(acc(rng), -0.99 * a_max, 0.99 * a_max);
+
+        inp.current_position[0] = p0;
+        inp.current_velocity[0] = v0;
+        inp.current_acceleration[0] = a0;
+        inp.target_position[0] = pf;
+        inp.target_velocity[0] = vf;
+        inp.target_acceleration[0] = af;
+        inp.max_velocity[0] = v_max;
+        inp.max_acceleration[0] = a_max;
+        inp.min_acceleration = std::array<double, 1>{-a_max};
+        inp.max_jerk[0] = j_max;
+
+        try {
+            Trajectory<1> traj;
+            const Result result = ruckig.calculate(inp, traj);
+            if (result == Result::ErrorInvalidInput) {
+                ++rejected;
+                continue;
+            }
+            if (result != Result::Working) {
+                ++errored;
+                continue;
+            }
+
+            const Limits lim {v_max, -v_max, a_max, -a_max};
+
+            // Inevitably-violating inputs: the acceleration points so hard
+            // out of the velocity box that even the fastest possible reduction
+            // (jerk straight toward zero) forces an excursion of at least
+            // a^2 / (2*j). The brake trajectory is the designed response for
+            // these; count them separately instead of flagging the solver.
+            const auto doomed = [&](double v, double a) {
+                if (a > 0.0 && v + a * a / (2 * j_max) > v_max + kLimitSlack) return true;
+                if (a < 0.0 && v - a * a / (2 * j_max) < -v_max - kLimitSlack) return true;
+                return false;
+            };
+            const bool inevitable =
+                doomed(v0, a0) || doomed(vf, af) ||
+                std::abs(a0) > a_max + kLimitSlack || std::abs(af) > a_max + kLimitSlack;
+
+            std::vector<Violation> out;
+            validate_trajectory(traj, lim, out);
+
+            const Sampler<1> sampler(traj);
+            const Sample<1> end = sampler.at(traj.get_duration());
+            if (std::abs(end.p[0] - pf) > kTargetSlackRel * std::max(1.0, std::abs(pf))) {
+                out.push_back({"target position missed", end.p[0], pf});
+            }
+            if (std::abs(end.v[0] - vf) > kTargetSlackRel * std::max(1.0, std::abs(vf))) {
+                out.push_back({"target velocity missed", end.v[0], vf});
+            }
+            if (std::abs(end.a[0] - af) > kTargetSlackRel * std::max(1.0, std::abs(af))) {
+                out.push_back({"target acceleration missed", end.a[0], af});
+            }
+
+            if (!out.empty() && inevitable) {
+                ++inevitable_count;
+            } else if (!out.empty()) {
+                ++flags;
+                if (printed < 20) {
+                    ++printed;
+                    std::printf("FLAG pos-sweep-%d %zu violation(s)\n", i, out.size());
+                    const size_t shown = std::min<size_t>(out.size(), 3);
+                    for (size_t k = 0; k < shown; ++k) {
+                        std::printf("       %s: %.12g (limit %.12g)\n", out[k].what.c_str(), out[k].value, out[k].bound);
+                    }
+                    std::printf("       input: p0=%.12g v0=%.12g a0=%.12g pf=%.12g vf=%.12g af=%.12g vmax=%.12g amax=%.12g jmax=%.12g\n",
+                                p0, v0, a0, pf, vf, af, v_max, a_max, j_max);
+                }
+            }
+        } catch (const RuckigError&) {
+            ++errored;
+        }
+    }
+    std::printf("position sweep: %d / %d flagged | inevitably-violating (brake response): %d | rejected-invalid: %d | explicit errors: %d\n",
+                flags, count, inevitable_count, rejected, errored);
+    return flags;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -220,6 +324,11 @@ int main(int argc, char* argv[]) {
         const int count = (argc >= 3) ? std::atoi(argv[2]) : 1000;
         const unsigned seed = (argc >= 4) ? static_cast<unsigned>(std::atoi(argv[3])) : 42u;
         return std::min(run_sweep(count, seed), 125);
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--sweep-position") == 0) {
+        const int count = (argc >= 3) ? std::atoi(argv[2]) : 1000;
+        const unsigned seed = (argc >= 4) ? static_cast<unsigned>(std::atoi(argv[3])) : 42u;
+        return std::min(run_position_sweep(count, seed), 125);
     }
     return std::min(run_builtin_cases(), 125);
 }

@@ -39,6 +39,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <random>
 #include <string>
@@ -90,33 +91,75 @@ bool validate_candidate(const Traj& traj, const RefProblem& pr, double v0, doubl
                         double vf, double af, std::vector<Violation>& out) {
     const oracle::Limits& lim = pr.lim;
     double p = 0.0, v = v0, a = a0;
-    bool entered = oracle::inside_box_1(v, a, lim);
-    auto latch_and_check = [&](double vv, double aa) {
-        if (!entered && oracle::inside_box_1(vv, aa, lim)) entered = true;
-        if (!entered) return;
-        if (vv > lim.v_max + oracle::kLimitSlack) out.push_back({"ref: velocity above max", vv, lim.v_max});
-        if (vv < lim.v_min - oracle::kLimitSlack) out.push_back({"ref: velocity below min", vv, lim.v_min});
-        if (aa > lim.a_max + oracle::kLimitSlack) out.push_back({"ref: acceleration above max", aa, lim.a_max});
-        if (aa < lim.a_min - oracle::kLimitSlack) out.push_back({"ref: acceleration below min", aa, lim.a_min});
+    const auto inside = [&](double vv, double aa) {
+        return vv <= lim.v_max + oracle::kLimitSlack && vv >= lim.v_min - oracle::kLimitSlack
+            && aa <= lim.a_max + oracle::kLimitSlack && aa >= lim.a_min - oracle::kLimitSlack;
     };
-    latch_and_check(v, a);
-    for (size_t i = 0; i < traj.times.size(); ++i) {
-        const double dt = traj.times[i];
-        const double j = traj.jerks[i];
+
+    // Entry-latching semantics matching Profile::check_for_velocity: events
+    // inside a constant-jerk phase are evaluated in time order, so an entry
+    // crossing that precedes an interior extremum puts that extremum under
+    // the limit contract.
+    const auto inside_entry = [&](double vv, double aa) {
+        return vv <= lim.v_max + 2 * oracle::kLimitSlack && vv >= lim.v_min - 2 * oracle::kLimitSlack
+            && aa <= lim.a_max + 2 * oracle::kLimitSlack && aa >= lim.a_min - 2 * oracle::kLimitSlack;
+    };
+    bool entered = inside(v, a);
+    auto advance = [&](double dt, double j) {
         if (dt < -oracle::kLimitSlack) out.push_back({"ref: negative duration", dt, 0.0});
-        if (dt <= 0.0) continue;
-        // interior extremum of v where a crosses zero inside the segment
+        if (dt <= 0.0) return;
+
+        double t_entry = std::numeric_limits<double>::infinity();
+        if (entered) {
+            t_entry = 0.0;
+        } else {
+            const auto consider = [&](double tt) {
+                if (tt < 0.0 || tt > dt || tt >= t_entry) return;
+                if (inside_entry(v + tt * (a + tt * j / 2), a + tt * j)) t_entry = tt;
+            };
+            for (double bound : {lim.v_max, lim.v_min}) {
+                const double c = v - bound;
+                if (j != 0.0) {
+                    const double disc = a*a - 2*j*c;
+                    if (disc >= 0.0) {
+                        const double sq = std::sqrt(disc);
+                        consider((-a + sq) / j);
+                        consider((-a - sq) / j);
+                    }
+                } else if (a != 0.0) {
+                    consider(-c / a);
+                }
+            }
+            for (double bound : {lim.a_max, lim.a_min}) {
+                if (j != 0.0) consider((bound - a) / j);
+            }
+            consider(dt);
+        }
+
         if (j != 0.0 && a * (a + dt * j) <= 0.0) {
             const double tz = -a / j;
-            if (tz > 0.0 && tz < dt) {
+            if (tz > 0.0 && tz < dt && t_entry <= tz) {
                 const double vz = v + tz * (a + tz * j / 2);
-                latch_and_check(vz, 0.0); // acceleration is zero at the extremum
+                if (vz > lim.v_max + oracle::kLimitSlack) out.push_back({"ref: velocity above max", vz, lim.v_max});
+                if (vz < lim.v_min - oracle::kLimitSlack) out.push_back({"ref: velocity below min", vz, lim.v_min});
             }
         }
+
         p += dt * (v + dt * (a / 2 + dt * j / 6));
         v += dt * (a + dt * j / 2);
         a += dt * j;
-        latch_and_check(v, a);
+
+        if (!entered && t_entry <= dt) entered = true;
+        if (entered) {
+            if (v > lim.v_max + oracle::kLimitSlack) out.push_back({"ref: velocity above max", v, lim.v_max});
+            if (v < lim.v_min - oracle::kLimitSlack) out.push_back({"ref: velocity below min", v, lim.v_min});
+            if (a > lim.a_max + oracle::kLimitSlack) out.push_back({"ref: acceleration above max", a, lim.a_max});
+            if (a < lim.a_min - oracle::kLimitSlack) out.push_back({"ref: acceleration below min", a, lim.a_min});
+        }
+    };
+
+    for (size_t i = 0; i < traj.times.size(); ++i) {
+        advance(traj.times[i], traj.jerks[i]);
     }
     if (std::abs(v - vf) > oracle::kTargetSlackRel * std::max(1.0, std::abs(vf))) {
         out.push_back({"ref: target velocity missed", v, vf});
@@ -414,9 +457,12 @@ bool reference_best(const RefProblem& pr, double v0, double a0, double vf, doubl
 }
 
 void print_case(double v0, double a0, double vf, double af, double vmax, double amax, double jmax) {
-    std::printf("v0=%.12g a0=%.12g vf=%.12g af=%.12g vmax=%.12g amax=%.12g jmax=%.12g\n",
+    std::printf("v0=%.17g a0=%.17g vf=%.17g af=%.17g vmax=%.17g amax=%.17g jmax=%.17g\n",
                 v0, a0, vf, af, vmax, amax, jmax);
 }
+
+bool necessarily_infeasible(const RefProblem& pr, double v0, double a0, double vf, double af,
+                            std::string* certificate);
 
 int run_case(double v0, double a0, double vf, double af, double vmax, double amax, double jmax) {
     const RefProblem pr{{vmax, -vmax, amax, -amax}, jmax};
@@ -426,6 +472,12 @@ int run_case(double v0, double a0, double vf, double af, double vmax, double ama
     if (!found) {
         std::printf("no reference solution\n");
         print_case(v0, a0, vf, af, vmax, amax, jmax);
+        std::string cert;
+        if (necessarily_infeasible(pr, v0, a0, vf, af, &cert)) {
+            std::printf("certificate: %s\n", cert.c_str());
+        } else {
+            std::printf("certificate: none (open refusal)\n");
+        }
         return 1;
     }
     std::printf("reference duration %.9g s\n", dur);
@@ -469,22 +521,51 @@ int run_case(double v0, double a0, double vf, double af, double vmax, double ama
         }
     } else {
         std::printf("fast path: error %d\n", static_cast<int>(result));
+        std::string cert;
+        if (necessarily_infeasible(pr, v0, a0, vf, af, &cert)) {
+            std::printf("certificate: %s\n", cert.c_str());
+        } else {
+            std::printf("certificate: none (open refusal)\n");
+        }
     }
     return 0;
 }
 
 // True when no trajectory respecting the velocity limits can exist: sitting
 // at a velocity boundary with acceleration pushing further out forces an
-// excursion of at least a^2 / (2*jMax). Used to classify consistent
-// solver/enumerator refusals.
-bool necessarily_infeasible(const RefProblem& pr, double v0, double a0, double vf, double af) {
-    const auto doomed = [&](double v, double a) {
-        if (a > 0.0 && v + a * a / (2 * pr.j_max) > pr.lim.v_max + 1e-9) return true;
-        if (a < 0.0 && v - a * a / (2 * pr.j_max) < pr.lim.v_min - 1e-9) return true;
+// excursion of at least a^2 / (2*jMax). Even driving the acceleration
+// straight to zero at maximum jerk, the state overshoots the box -- so every
+// box-respecting trajectory violates it. Used to classify consistent
+// solver/enumerator refusals with an explicit, machine-checkable certificate.
+bool necessarily_infeasible(const RefProblem& pr, double v0, double a0, double vf, double af,
+                            std::string* certificate = nullptr) {
+    const auto doomed = [&](double v, double a, const char* which, std::string* out) {
+        if (a > 0.0 && v + a * a / (2 * pr.j_max) > pr.lim.v_max + 1e-9) {
+            if (out) {
+                *out += std::string(which) + ": upward doom -- v=" + std::to_string(v)
+                    + " + a^2/(2j)=" + std::to_string(a * a / (2 * pr.j_max))
+                    + " > vMax=" + std::to_string(pr.lim.v_max);
+            }
+            return true;
+        }
+        if (a < 0.0 && v - a * a / (2 * pr.j_max) < pr.lim.v_min - 1e-9) {
+            if (out) {
+                *out += std::string(which) + ": downward doom -- v=" + std::to_string(v)
+                    + " - a^2/(2j)=" + std::to_string(a * a / (2 * pr.j_max))
+                    + " < vMin=" + std::to_string(pr.lim.v_min);
+            }
+            return true;
+        }
         return false;
     };
     if (pr.j_max <= 0.0 || !std::isfinite(pr.j_max)) return false;
-    return doomed(v0, a0) || doomed(vf, af);
+    std::string scratch;
+    const bool start_doom = doomed(v0, a0, "start", certificate ? &scratch : nullptr);
+    const bool target_doom = start_doom ? false : doomed(vf, af, "target", certificate ? &scratch : nullptr);
+    if ((start_doom || target_doom) && certificate) {
+        *certificate = scratch;
+    }
+    return start_doom || target_doom;
 }
 
 int run_sweep(int count, unsigned seed) {
@@ -498,6 +579,16 @@ int run_sweep(int count, unsigned seed) {
     struct Sample6 { double v0, a0, vf, af, vmax, amax, jmax; };
     int clean = 0, missed = 0, violated = 0, suboptimal = 0, unverified = 0;
     int rejected = 0, both_miss = 0;
+
+    // Winning-pattern histogram over the reference optimum wherever the fast
+    // path errs or loses: this is the evidence that selects which solver
+    // family to add next.
+    std::map<std::string, int> miss_patterns, slow_patterns;
+    const auto pattern_of = [](const Traj& t) {
+        std::string s;
+        for (double j : t.jerks) s += (j > 0.0 ? '+' : (j < 0.0 ? '-' : '0'));
+        return s;
+    };
     std::vector<Sample6> missed_ex, violated_ex, suboptimal_ex, unverified_ex;
     int both_miss_infeasible = 0;
     std::vector<Sample6> open_miss_ex;
@@ -537,6 +628,7 @@ int run_sweep(int count, unsigned seed) {
         if (result != Result::Working) {
             if (ref_found) {
                 ++missed;
+                ++miss_patterns[pattern_of(best)];
                 if (missed_ex.size() < 8) missed_ex.push_back(ex());
             } else {
                 ++both_miss;
@@ -575,6 +667,7 @@ int run_sweep(int count, unsigned seed) {
             if (unverified_ex.size() < 8) unverified_ex.push_back(ex());
         } else if (fdur > bdur * kOptSlack) {
             ++suboptimal;
+            ++slow_patterns[pattern_of(best)];
             if (suboptimal_ex.size() < 8) suboptimal_ex.push_back(ex());
         } else {
             ++clean;
@@ -587,6 +680,16 @@ int run_sweep(int count, unsigned seed) {
             print_case(s.v0, s.a0, s.vf, s.af, s.vmax, s.amax, s.jmax);
         }
     };
+    const auto dump_hist = [](const char* tag, const std::map<std::string, int>& h) {
+        std::vector<std::pair<int, const std::string*>> rows;
+        for (const auto& [pat, n] : h) rows.push_back({n, &pat});
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& [n, pat] : rows) {
+            std::printf("HIST %s %-8s %d\n", tag, pat->c_str(), n);
+        }
+    };
+    dump_hist("miss", miss_patterns);
+    dump_hist("slow", slow_patterns);
     dump("MISSED", missed_ex);
     dump("VIOLATED", violated_ex);
     dump("SUBOPTIMAL", suboptimal_ex);
