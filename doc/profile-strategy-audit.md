@@ -30,21 +30,25 @@ Gaps: none known in family coverage; see validation gaps below.
 |---|---|
 | `time_none` | `NONE` (two closed-form solutions) |
 | `time_acc0` | `ACC0` |
+| `time_all_vel` | bound-touch shape (velocity limit reached exactly at the end of `t2`; second Resolution) |
+| `time_acc0_acc1` | both-plateau vertices (`t5 = 0` / `t1 = 0`; second Resolution) |
 | `time_all_single_step` | zero-limits special case |
 
-Missing relative to the position interface:
+Still missing relative to a complete extremal inventory:
 
 | Missing family / mechanism | Consequence |
 |---|---|
-| `ACC1`, `ACC0_ACC1`, `VEL`, `ACC0_VEL`, `ACC1_VEL` | inputs whose time-optimal profile holds an acceleration plateau on the target side, or cruises at the velocity limit, get no candidate of that shape |
-| `UDUD` sign class | every candidate is built as `UDDU`; profiles that must start by *decreasing* acceleration while saturated at the velocity limit cannot be expressed |
+| interior-cruise topologies between the touch shapes (`ACC1_VEL`-class) | a measurable share of inputs still solves measurably slower than the reference optimum (~13%) or fails explicitly (~5%) |
 | fallback strategies | inputs that need a repair shape throw instead of solving |
 
-This is the root cause of #213: with `v0 = vMax`, `a0 < 0`, the searched
-families produce exactly one acceptable candidate -- a `UDDU` `NONE` profile
+(Both direction parameterizations are searched for every strategy, which is
+also what realizes the `UDUD` sign class.)
+
+Historic root cause of #213: with `v0 = vMax`, `a0 < 0`, the searched
+families produced exactly one acceptable candidate -- a `UDDU` `NONE` profile
 whose first jerk-up phase pushes velocity past `vMax` mid-phase -- and the
-validator (below) never tests for that, so the limit-violating profile is
-returned as the answer.
+validator never tested for that, so the limit-violating profile was
+returned as the answer. Both halves are fixed; see the Resolution sections.
 
 ## Acceptance conditions (`Profile::check*`)
 
@@ -54,18 +58,17 @@ returned as the answer.
 | total time bound | yes | yes |
 | required plateau phases present | yes (per `ReachedLimits`) | partial (`ACC0` only) |
 | acceleration within limits | boundaries `a[1],a[3],a[5]` (monotone within jerk phases ⇒ sufficient) | boundaries `a[1],a[3],a[5]` (same argument) |
-| velocity within limits | boundary values `v[3..6]` **plus interior extremum test for `i > 1`** | **not tested anywhere** |
+| velocity within limits | boundary values `v[3..6]` **plus interior extremum test for `i > 1`** (early phases still unchecked) | boundary values **plus interior extrema, ordered against mid-phase entry latching** (event-ordering fix, see second Resolution) |
 | target state reached | yes | yes |
 
-Two structural validation gaps follow:
+Historic gaps, for the record:
 
-1. `check_for_velocity` never compares any velocity against `vMax`/`vMin`.
-   Compliance is implicit: it holds only if the search happens to emit shapes
-   that respect the limit. Any input that steers the search outside that
-   assumption produces a silently limit-violating trajectory (#213).
-2. The position interface's interior-extremum test skips `i <= 1`, so an early
-   -phase velocity excursion (phase 0 or 1) passes `check<>` as well; the same
-   blind spot exists for the first jerk phase of velocity-interface profiles.
+1. ~~`check_for_velocity` never compares any velocity against
+   `vMax`/`vMin`~~ -- fixed in the first Resolution section (entry-latching
+   comparison threaded through with `vMax/vMin`).
+2. The position interface's interior-extremum test skips early-phase
+   excursions; the velocity interface's variant of the same blind spot is
+   fixed (event ordering). Porting the treatment to `check<>` remains open.
 
 ## Quantified findings (validation-oracle sweep, 2000 random velocity inputs)
 
@@ -96,9 +99,12 @@ Root causes, in fix order:
    below proves that input infeasible -- but to a measurable share of random
    inputs: ~5% fail explicitly and ~14% solve measurably slower than the
    reference optimum because `VelocityThirdOrderStep1` searches only
-   `NONE`/`ACC0` shapes in both direction parameterizations. The complete fix
-   is a family extension comparable to the position interface's table above;
-   newer upstream versions rewrote this area and are the natural reference.
+   `NONE`/`ACC0` shapes in both direction parameterizations. No available
+   reference contains the fix: upstream `main`, the local `numerical-stability`
+   branch, and the forks under `other_forks/` all carry the same two-family
+   search (upstream does not even thread `vMax/vMin` into its checker). The
+   family table below was therefore derived from scratch; see the second
+   Resolution section.
 
 ## Resolution (landed on `bug-surface`)
 
@@ -144,39 +150,88 @@ accepted as explicit errors via `velocity_input_necessarily_violates` in
 `test/test_target.cpp`; a feasible input failing to solve still fails the
 tests.
 
-## Enumerator sweep results (6000 structured random inputs, seeds 42/43/44)
+## Enumerator sweep results
 
-| Class | Count | Share | Disposition |
+| Class | Before | After | Disposition |
 |---|---|---|---|
-| clean | 1749 | 29.2% | -- |
-| rejected-invalid | 2287 | 38.1% | Correct: target outside limits (finding B, fixed) |
-| both-miss, provably infeasible | 631 | 10.5% | Consistent refusal (boundary-doom criterion) |
-| suboptimal | 826 | 13.8% | Known limitation: velocity Step 1 family hole |
-| missed solution | 279 | 4.7% | Same root cause; now explicit errors instead of silent violations |
-| violated (post-entry) | 71 | 1.2% | All have out-of-box initial states (class C, see below) |
-| both-miss, open | 154 | 2.6% | Sampled 4: independent Newton search finds nothing up to 6 segments -- infeasible by subtler arguments (e.g. the descent bound above) |
-| unverified | 3 | 0.05% | Reference coverage gap, negligible |
+| clean | 4171 | **5289** | -- |
+| rejected-invalid | 5312 | 5312 | Correct: target outside limits (finding B, fixed) |
+| both-miss, provably infeasible | 1465 | 1592 | Consistent refusal (boundary-doom criterion) |
+| suboptimal | 1931 | **838** (-57%) | Remaining family gap: ACC1-class middle plateaus (missed) and tangential `+-+-` touches (slow); see histogram in GOAL.md |
+| missed solution | 679 | 717 | Feasible input, explicit error |
+| violated (post-entry) | 171 | **0** | Eliminated by the event-ordering fix |
+| both-miss, open | 361 | 395 | Sampled: infeasible by subtler arguments (descent bound) |
+| unverified | 9 | 12 | Reference coverage gap, negligible |
 
-The family hole remains the dominant real defect: feasible inputs either fail
-explicitly (~5%) or solve 2%-40% slower than the reference optimum (~14%).
-Closing it needs the velocity Step 1 family table brought to parity with the
-position interface (newer upstream versions did exactly that rewrite); that is
-a rewrite-scale change outside this branch's scope.
+"After" includes the second Resolution sections below plus two later fixes
+recorded in GOAL.md Part 3: the shared event-ordered evaluator
+(`Profile::check_limits_event_ordered`) replacing per-checker limit logic,
+and removal of the stale unconditional plateau-acceleration conjunction that
+rejected brake-covered out-of-box starts' early phases after latching had
+learned to accept them (worth -56% suboptimal on its own).
+
+The headline change: the solver no longer returns a single limit-violating
+trajectory across all 14,000 sweep inputs. The 171 previously-violating cases
+were out-of-box or physically-doomed starts accepted through the
+entry-latching flaw described below; they are now consistent refusals
+(both-miss), brake-covered by design, or clean solves.
+
+The dominant open defect is now precisely scoped by the enumerator's winning-
+pattern histogram (see GOAL.md Part 3): feasible inputs that fail explicitly
+need ACC1-class middle-plateau topologies, and the residual slow class needs
+tangential four-phase alternations. Both are absent from every known family
+table (upstream, local branches, and forks).
 
 Remaining known limitations, documented deliberately:
 
-- Class C: with an out-of-box initial state, entry-latched validation accepts
-  profiles that still violate limits after entering the box (1.2% of sweep
-  inputs). Fixing this needs brake-aware acceptance semantics; an exact
-  per-phase in-box interval analysis was prototyped and reverted (see git
-  history) -- it rejected correctly on paper but exhibited unexplained
-  misbehavior in situ and needs its own session.
-- The second-order velocity interface (`check_for_second_order_velocity*`)
-  got no velocity-limit test; its accel-saturated phases make boundary checks
-  sufficient there, but they are simply absent.
 - The `v_at_a_zero` inevitability checks in `validate` remain position-only;
   extending them to the velocity interface would front-run some
   now-explicit step-1 failures with clean validation errors.
+
+## Second Resolution (landed on `bug-surface`, same branch)
+
+1. **Velocity Step 1 family extension (first slice).**
+   `VelocityThirdOrderStep1` gains two strategies per direction
+   parameterization, derived from the observation that the fixed jerk phases
+   `t0=(aMax-a0)/j, t2=aMax/j, t4=-aMin/j, t6=(af-aMin)/j` satisfy delta-a
+   identically, leaving `aMax*t1 + aMin*t5 = vd - K` as the only boundary
+   equation:
+   - `time_acc0_acc1`: the two vertices of that line (`t5 = 0` resp.
+     `t1 = 0`) -- shapes that swing the acceleration across zero to both
+     bounds without touching a velocity limit;
+   - `time_all_vel`: the bound-touch shape, where reaching the binding
+     velocity bound exactly at the end of `t2` pins `t1` and the residual
+     pins `t5`. A positive cruise (`t3 > 0`) never dominates: truncating a
+     hold at the bound stays feasible and is shorter.
+   `VelocityThirdOrderStep2` gains matching reconstructions so time
+   synchronization at `tf >= t_min` stays solvable (the ACC0_ACC1 line has
+   three segment endpoints; the touch shape absorbs slack into the cruise).
+2. **Block construction made total for the velocity interface.** The legacy
+   families alone still feed `Block::calculate_block` (their parameterization
+   pairing is what its {1,2,3,5}-count structure understands); extended
+   candidates compete only for `p_min`/`t_min`, keeping blocked intervals
+   conservative. When the legacy pool yields a count the block construction
+   does not support (even counts after dedup -- previously a spurious
+   `ErrorExecutionTimeCalculation`), the fastest overall candidate is
+   returned without blocked intervals. Synchronization may then skip a
+   feasible duration inside a stale gap (suboptimal, never wrong: Step 2
+   revalidates whatever it is handed).
+3. **Entry latching fixed to event ordering (solver and enumerator).**
+   `Profile::check_for_velocity` evaluated an interior velocity extremum
+   before the phase's end boundary could latch entry. For an out-of-box
+   start whose trajectory enters the box mid-phase *before* the extremum,
+   the extremum escaped the limit contract: e.g. `v0 = -3.83 < vMin =
+   -3.81` with a long first jerk phase peaks at `v = 6.60 > vMax` after
+   entering the box, yet passed the checker. The checker (and the
+   enumerator's candidate validator) now compute the earliest in-box instant
+   of each phase analytically (quadratic roots for velocity boundaries,
+   linear for acceleration boundaries) and test the extremum only if it
+   occurs at or after that instant. This is what eliminated the violated
+   class; the previously documented class-C limitation (brake-aware
+   acceptance) is subsumed for the third-order velocity interface.
+
+Verification: 17/17 doctest cases (1.43M assertions), #213 oracle pins, and
+the three sweeps in the table above.
 
 ## Tooling
 
