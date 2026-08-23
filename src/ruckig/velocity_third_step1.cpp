@@ -256,6 +256,9 @@ return_block:
 
     if (legacy_count > 0 && Block::calculate_block(block, valid_profiles, legacy_count)) {
         if (have_extended_best && valid_profiles[extended_best].t_sum.back() + valid_profiles[extended_best].brake.duration + valid_profiles[extended_best].accel.duration < block.t_min) {
+            // The blocked intervals describe the legacy landscape; the
+            // extended families serve durations below it through Step 2.
+            block.intervals_lower_bound = block.t_min;
             block.set_min_profile(valid_profiles[extended_best]);
         }
         return true;
