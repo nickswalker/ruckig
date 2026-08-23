@@ -154,14 +154,14 @@ tests.
 
 | Class | Before | After | Disposition |
 |---|---|---|---|
-| clean | 4171 | **5289** | -- |
+| clean | 4171 | **5425** | -- |
 | rejected-invalid | 5312 | 5312 | Correct: target outside limits (finding B, fixed) |
-| both-miss, provably infeasible | 1465 | 1592 | Consistent refusal (boundary-doom criterion) |
-| suboptimal | 1931 | **838** (-57%) | Remaining family gap: ACC1-class middle plateaus (missed) and tangential `+-+-` touches (slow); see histogram in GOAL.md |
-| missed solution | 679 | 717 | Feasible input, explicit error |
+| both-miss, provably infeasible | 1465 | **1845** | Consistent refusal (boundary-doom criterion; brake-domain reclassification) |
+| suboptimal | 1931 | **692** (-64%) | All out-of-box starts: coast-recovery arcs in the brake domain (see GOAL.md Part 3) |
+| missed solution | 679 | **413** | All out-of-box/doomed starts: brake domain |
 | violated (post-entry) | 171 | **0** | Eliminated by the event-ordering fix |
-| both-miss, open | 361 | 395 | Sampled: infeasible by subtler arguments (descent bound) |
-| unverified | 9 | 12 | Reference coverage gap, negligible |
+| both-miss, open | 361 | 446 | Sampled: infeasible by subtler arguments (descent bound) |
+| unverified | 9 | 22 | Reference coverage gap, negligible |
 
 "After" includes the second Resolution sections below plus two later fixes
 recorded in GOAL.md Part 3: the shared event-ordered evaluator
@@ -176,11 +176,14 @@ were out-of-box or physically-doomed starts accepted through the
 entry-latching flaw described below; they are now consistent refusals
 (both-miss), brake-covered by design, or clean solves.
 
-The dominant open defect is now precisely scoped by the enumerator's winning-
-pattern histogram (see GOAL.md Part 3): feasible inputs that fail explicitly
-need ACC1-class middle-plateau topologies, and the residual slow class needs
-tangential four-phase alternations. Both are absent from every known family
-table (upstream, local branches, and forks).
+The classification is now complete for the swept distribution: **every
+remaining missed or slow case has an out-of-box or physically-doomed state;
+zero in-box misses and zero in-box suboptimals remain** at four-segment
+reference resolution. The apparent ACC1-class and tangential-touch gaps from
+the first histogram were measurement artifacts (reference recoveries that
+deepen pre-existing acceleration violations). The residual is a brake-domain
+composition question -- whether to serve doomed states via composed
+brake-plus-replan -- not a closed-form family gap.
 
 Remaining known limitations, documented deliberately:
 

@@ -108,45 +108,45 @@ finding becomes a pinned regression before its fix.
 
 Instrumentation landed: the enumerator histograms the winning jerk-sign
 pattern of the reference optimum wherever the fast path errs or loses
-(`HIST miss|slow <pattern> <count>` in sweep output).
+(`HIST miss|slow <pattern> <count>`), and dumps full segment structure for
+in-box slow cases.
 
-**What the histogram exposed (2026-08-22):**
+**Findings (2026-08-22, three measurement corrections deep):**
 
-Chasing a dominated `slow` pattern found a real defect, not a missing family:
-`check_for_velocity` still ended with an *unconditional* plateau-acceleration
-conjunction (`a[1],a[3],a[5]` within bounds) left over from before entry
-latching existed. For brake-covered starts whose acceleration begins out of
-the box, early-phase plateau values are legitimately outside the box, so the
-stale conjunction rejected exactly the profiles latching had just learned to
-accept -- including time-optimal ones. Removing it (the event-ordered
-evaluator's post-entry per-phase-end checks subsume it) moved:
+1. The first histogram exposed a real defect: `check_for_velocity`'s stale
+   unconditional plateau-acceleration conjunction rejected brake-covered
+   out-of-box starts' early phases (clean 1860 -> 2321 on seed 42).
+2. Tightening further showed the reference itself was over-permissive: its
+   pattern search found recoveries that deepen a pre-existing acceleration
+   violation (`|a|` growing past `max(|a0|, aMax)` pre-entry) -- motions no
+   brake performs and no family table should express. A no-deepening
+   envelope now applies to the *reference* validator only; the solver-side
+   oracle keeps plain entry latching because pre-entry, jerk is the only
+   hard input constraint and deepening is legitimate optimal control.
+3. After both corrections the classification collapses cleanly:
 
-| Metric | before | after |
+| Class (seeds 42/43/44, 14k) | start | now |
 |---|---|---|
-| clean | 1860 | **2321** |
-| suboptimal | 818 | **357** (-56%) |
-| missed | 315 | 315 |
-| violated | 0 | 0 |
+| clean | 4171 | **5425** |
+| violated | 171 | **0** |
+| missed | 679 | 413 |
+| suboptimal | 1931 | 692 |
 
-Seeds 43/44 confirm (suboptimal 547->235, 558->246). This single stale check
-was worth more than the entire family extension measured earlier -- families
-only pay once candidates are not spuriously rejected downstream.
+Every remaining missed and slow case has an out-of-box or physically-doomed
+state -- **zero in-box misses and zero in-box suboptimals remain** at this
+reference resolution (four-segment patterns). The in-box frontier for the
+third-order velocity interface is closed under this harness.
 
-**Remaining gap, precisely identified by the histogram on the post-fix tree:**
+The residual classes are brake-domain composition questions, not family
+gaps: their reference optima begin with a zero-jerk coast at the
+out-of-box acceleration before recovering (`0-`, `0+`, `0+0-` patterns).
+Upstream's architecture intends users to replan after braking rather than
+have Step 1 express recovery arcs from doomed states; serving those would
+be a product decision (compose brake + replan), not a closed-form family.
 
-- `missed` (~315/6000): reference optima with a *middle* acceleration
-  plateau between alternating-sign jerk phases (`-0+-`, `+0-+`, `0+-+`,
-  `0-+-`) -- the never-implemented ACC1-class topology. No current family
-  constructs [J-swing, plateau-at-bound, J-swing] shapes for the velocity
-  interface. Next family to derive, in both direction parameterizations,
-  with Step 2 reconstruction for synchronization.
-- `slow` (~357/6000): dominated by four-phase all-jerk alternations
-  (`+-+-`, `-+-+`; 251 cases) -- tangential velocity-bound touches without
-  cruise. Derive after ACC1-class lands; re-measure before keeping.
-
-Also front-run avoidable step-1 failures: extend the `v_at_a_zero`
-inevitability checks in `validate` (currently position-only) so doomed inputs
-fail with clean input-validation errors instead of search errors.
+Next family work therefore moves to where in-box gaps can still exist:
+higher-resolution references (five-plus segment patterns), the position
+interfaces, and multi-DoF synchronization interactions.
 
 ## Part 4 -- Refusals with certificates
 

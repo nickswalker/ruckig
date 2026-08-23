@@ -129,6 +129,9 @@ inline void validate_trajectory(const Trajectory<1>& traj, const Limits& lim,
 
             walk_interval(sampler, prev, cur, lim, out, 0);
         }
+        // Pre-entry samples skip limit checks entirely (entry latching):
+        // pre-entry, jerk is the only hard input constraint, and both the
+        // brake and the main profile's recovery arcs are legitimate.
         prev = cur;
     }
 }

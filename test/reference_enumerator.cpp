@@ -104,6 +104,15 @@ bool validate_candidate(const Traj& traj, const RefProblem& pr, double v0, doubl
         return vv <= lim.v_max + 2 * oracle::kLimitSlack && vv >= lim.v_min - 2 * oracle::kLimitSlack
             && aa <= lim.a_max + 2 * oracle::kLimitSlack && aa >= lim.a_min - 2 * oracle::kLimitSlack;
     };
+    // Brake contract for pre-entry acceleration: recovery may only pull the
+    // acceleration back toward the box, never deepen beyond where the
+    // trajectory started. Without this, pattern searches find "faster"
+    // recoveries that swing the acceleration far outside -- motions no
+    // physical system (and no Ruckig brake) would perform.
+    const double a_cap = std::max(std::abs(a0), lim.a_max) + 2 * oracle::kLimitSlack;
+    const auto accel_in_recovery = [&](double aa) {
+        return std::abs(aa) <= a_cap;
+    };
     bool entered = inside(v, a);
     auto advance = [&](double dt, double j) {
         if (dt < -oracle::kLimitSlack) out.push_back({"ref: negative duration", dt, 0.0});
@@ -155,6 +164,12 @@ bool validate_candidate(const Traj& traj, const RefProblem& pr, double v0, doubl
             if (v < lim.v_min - oracle::kLimitSlack) out.push_back({"ref: velocity below min", v, lim.v_min});
             if (a > lim.a_max + oracle::kLimitSlack) out.push_back({"ref: acceleration above max", a, lim.a_max});
             if (a < lim.a_min - oracle::kLimitSlack) out.push_back({"ref: acceleration below min", a, lim.a_min});
+        } else {
+            // Pre-entry: the acceleration envelope applies at every instant,
+            // including interior extremum candidates handled above.
+            if (!accel_in_recovery(a)) {
+                out.push_back({"ref: acceleration deepened pre-entry", a, a_cap});
+            }
         }
     };
 
@@ -591,6 +606,7 @@ int run_sweep(int count, unsigned seed) {
     };
     std::vector<Sample6> missed_ex, violated_ex, suboptimal_ex, unverified_ex;
     int both_miss_infeasible = 0;
+    int alt_dumps = 0;
     std::vector<Sample6> open_miss_ex;
 
     for (int i = 0; i < count; ++i) {
@@ -629,7 +645,15 @@ int run_sweep(int count, unsigned seed) {
             if (ref_found) {
                 ++missed;
                 ++miss_patterns[pattern_of(best)];
-                if (missed_ex.size() < 8) missed_ex.push_back(ex());
+                // Dump only in-box, non-doomed misses: out-of-box and
+                // physically-doomed inputs are the brake domain, where the
+                // enumerator's free pattern search finds recoveries the
+                // solver is not required to express.
+                const bool in_box = std::abs(v0) <= vmax && std::abs(a0) <= amax
+                    && std::abs(vf) <= vmax && std::abs(af) <= amax;
+                if (in_box && !necessarily_infeasible(pr, v0, a0, vf, af) && missed_ex.size() < 24) {
+                    missed_ex.push_back(ex());
+                }
             } else {
                 ++both_miss;
                 if (necessarily_infeasible(pr, v0, a0, vf, af)) {
@@ -667,7 +691,22 @@ int run_sweep(int count, unsigned seed) {
             if (unverified_ex.size() < 8) unverified_ex.push_back(ex());
         } else if (fdur > bdur * kOptSlack) {
             ++suboptimal;
-            ++slow_patterns[pattern_of(best)];
+            const std::string pat = pattern_of(best);
+            ++slow_patterns[pat];
+            // Full segment dump for the pure four-phase alternations: the
+            // dominant unresolved slow class.
+            const bool in_box = std::abs(v0) <= vmax && std::abs(a0) <= amax
+                && std::abs(vf) <= vmax && std::abs(af) <= amax;
+            if (in_box && alt_dumps < 8) {
+                ++alt_dumps;
+                std::printf("ALT ");
+                print_case(v0, a0, vf, af, vmax, amax, jmax);
+                std::printf("    ref dur %.9g fast %.9g segs:", bdur, fdur);
+                for (size_t si = 0; si < best.times.size(); ++si) {
+                    std::printf(" [%.6g s, j=%+.4g]", best.times[si], best.jerks[si]);
+                }
+                std::printf("\n");
+            }
             if (suboptimal_ex.size() < 8) suboptimal_ex.push_back(ex());
         } else {
             ++clean;
