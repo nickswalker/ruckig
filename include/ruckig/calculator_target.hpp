@@ -585,6 +585,61 @@ public:
         }
 
 
+        // Post-solve verification for extreme per-DoF limit ratios: when one
+        // DoF's velocity or jerk budget is more than ~20x tighter than the
+        // others, the synchronization can emit plans that ride far outside
+        // the tight DoF's limits. Never hand such a plan to the user --
+        // report the calculation failure instead.
+        {
+            double v_max_all = 0.0, v_min_mag = std::numeric_limits<double>::infinity();
+            double j_max_all = 0.0, j_min_mag = std::numeric_limits<double>::infinity();
+            for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+                if (!inp_enabled[dof]) {
+                    continue;
+                }
+                v_max_all = std::max(v_max_all, inp.max_velocity[dof]);
+                v_min_mag = std::min(v_min_mag, inp.max_velocity[dof]);
+                j_max_all = std::max(j_max_all, inp.max_jerk[dof]);
+                j_min_mag = std::min(j_min_mag, inp.max_jerk[dof]);
+            }
+
+            const bool extreme_ratios = (v_min_mag > 0.0 && v_max_all / v_min_mag > 20.0) || (j_min_mag > 0.0 && j_max_all / j_min_mag > 20.0);
+            if (extreme_ratios && traj.duration > 0.0) {
+                bool violates {false};
+                for (size_t dof = 0; dof < degrees_of_freedom && !violates; ++dof) {
+                    if (!inp_enabled[dof]) {
+                        continue;
+                    }
+                    const Profile& p = traj.profiles[0][dof];
+                    const double v_hi = inp.max_velocity[dof] + 1e-9 * std::max(1.0, inp.max_velocity[dof]);
+                    const double v_lo = (inp.min_velocity ? inp.min_velocity.value()[dof] : -inp.max_velocity[dof]) - 1e-9 * std::max(1.0, inp.max_velocity[dof]);
+                    const double a_hi = inp.max_acceleration[dof] + 1e-9 * std::max(1.0, inp.max_acceleration[dof]);
+                    const double a_lo = (inp.min_acceleration ? inp.min_acceleration.value()[dof] : -inp.max_acceleration[dof]) - 1e-9 * std::max(1.0, inp.max_acceleration[dof]);
+                    for (size_t i = 0; i < 7 && !violates; ++i) {
+                        if (p.t[i] <= 0.0) {
+                            continue;
+                        }
+                        for (size_t k = 1; k <= 16; ++k) {
+                            const double tau = p.t[i] * static_cast<double>(k) / 16.0;
+                            const auto [pv, vv, av] = integrate(tau, p.p[i], p.v[i], p.a[i], p.j[i]);
+                            (void)pv;
+                            if (vv > v_hi || vv < v_lo || av > a_hi || av < a_lo) {
+                                violates = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (violates) {
+                    if constexpr (throw_error) {
+                        throw RuckigError("synchronized plan violates the per-DoF limits under extreme limit ratios.");
+                    }
+                    return Result::ErrorExecutionTimeCalculation;
+                }
+            }
+        }
+
         return Result::Working;
     }
 
