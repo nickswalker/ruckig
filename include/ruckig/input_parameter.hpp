@@ -71,11 +71,9 @@ class InputParameter {
         enabled.resize(dofs);
     }
 
-#if defined WITH_CLOUD_CLIENT
     void reserve(size_t max_number_of_waypoints) {
         intermediate_positions.reserve(max_number_of_waypoints);
     }
-#endif
 
 public:
     size_t degrees_of_freedom;
@@ -141,7 +139,6 @@ public:
         initialize();
     }
 
-#if defined WITH_CLOUD_CLIENT
     template<size_t D = DOFs, typename std::enable_if<(D >= 1), int>::type = 0>
     InputParameter(size_t max_number_of_waypoints): degrees_of_freedom(DOFs) {
         reserve(max_number_of_waypoints);
@@ -154,7 +151,6 @@ public:
         resize(dofs);
         initialize();
     }
-#endif
 
     //! Validate the input for trajectory calculation
     template<bool throw_validation_error = true>
@@ -437,6 +433,12 @@ public:
                 }
                 return false;
             }
+            // Waypoint support is not available in this fork (yet).
+            if constexpr (throw_validation_error) {
+                throw RuckigError("intermediate positions are not supported by this fork.");
+            }
+            return false;
+
 
             for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
                 const double jMax = max_jerk[dof];

@@ -69,9 +69,7 @@ limited by velocity, acceleration, and jerk constraints.";
 
     nb::class_<Trajectory<DynamicDOFs>>(m, "Trajectory")
         .def(nb::init<size_t>(), "dofs"_a)
-#if defined WITH_CLOUD_CLIENT
         .def(nb::init<size_t, size_t>(), "dofs"_a, "max_number_of_waypoints"_a)
-#endif
         .def_ro("degrees_of_freedom", &Trajectory<DynamicDOFs>::degrees_of_freedom)
         .def_prop_ro("profiles", &Trajectory<DynamicDOFs>::get_profiles)
         .def_prop_ro("duration", &Trajectory<DynamicDOFs>::get_duration)
@@ -95,9 +93,7 @@ limited by velocity, acceleration, and jerk constraints.";
 
     nb::class_<InputParameter<DynamicDOFs>>(m, "InputParameter")
         .def(nb::init<size_t>(), "dofs"_a)
-#if defined WITH_CLOUD_CLIENT
         .def(nb::init<size_t, size_t>(), "dofs"_a, "max_number_of_waypoints"_a)
-#endif
         .def_ro("degrees_of_freedom", &InputParameter<DynamicDOFs>::degrees_of_freedom)
         .def_rw("current_position", &InputParameter<DynamicDOFs>::current_position)
         .def_rw("current_velocity", &InputParameter<DynamicDOFs>::current_velocity)
@@ -135,9 +131,7 @@ limited by velocity, acceleration, and jerk constraints.";
 
     nb::class_<OutputParameter<DynamicDOFs>>(m, "OutputParameter")
         .def(nb::init<size_t>(), "dofs"_a)
-#if defined WITH_CLOUD_CLIENT
         .def(nb::init<size_t, size_t>(), "dofs"_a, "max_number_of_waypoints"_a)
-#endif
         .def_ro("degrees_of_freedom", &OutputParameter<DynamicDOFs>::degrees_of_freedom)
         .def_ro("new_position", &OutputParameter<DynamicDOFs>::new_position)
         .def_ro("new_velocity", &OutputParameter<DynamicDOFs>::new_velocity)
@@ -159,10 +153,8 @@ limited by velocity, acceleration, and jerk constraints.";
     nb::class_<RuckigThrow<DynamicDOFs>>(m, "Ruckig")
         .def(nb::init<size_t>(), "dofs"_a)
         .def(nb::init<size_t, double>(), "dofs"_a, "delta_time"_a)
-#if defined WITH_CLOUD_CLIENT
         .def(nb::init<size_t, double, size_t>(), "dofs"_a, "delta_time"_a, "max_number_of_waypoints"_a=0)
         .def("filter_intermediate_positions", &RuckigThrow<DynamicDOFs>::filter_intermediate_positions, "input"_a, "threshold_distance"_a)
-#endif
         .def_ro("max_number_of_waypoints", &RuckigThrow<DynamicDOFs>::max_number_of_waypoints)
         .def_ro("degrees_of_freedom", &RuckigThrow<DynamicDOFs>::degrees_of_freedom)
         .def_rw("delta_time", &RuckigThrow<DynamicDOFs>::delta_time)

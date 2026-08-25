@@ -299,9 +299,7 @@ public:
     template<bool throw_error>
     Result calculate_attempt(const InputParameter<DOFs, CustomVector>& inp, Trajectory<DOFs, CustomVector>& traj, double delta_time, bool& was_interrupted) {
         was_interrupted = false;
-#if defined WITH_CLOUD_CLIENT
         traj.resize(0);
-#endif
 
         for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
             auto& p = traj.profiles[0][dof];

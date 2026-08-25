@@ -94,7 +94,6 @@ public:
     {
     }
 
-#if defined WITH_CLOUD_CLIENT
     template<size_t D = DOFs, typename std::enable_if<(D >= 1), int>::type = 0>
     explicit Ruckig(double delta_time, size_t max_number_of_waypoints):
         current_input(InputParameter<DOFs, CustomVector>(max_number_of_waypoints)),
@@ -104,7 +103,6 @@ public:
         delta_time(delta_time)
     {
     }
-#endif
 
     template<size_t D = DOFs, typename std::enable_if<(D == 0), int>::type = 0>
     explicit Ruckig(size_t dofs):
@@ -126,7 +124,6 @@ public:
     {
     }
 
-#if defined WITH_CLOUD_CLIENT
     template<size_t D = DOFs, typename std::enable_if<(D == 0), int>::type = 0>
     explicit Ruckig(size_t dofs, double delta_time, size_t max_number_of_waypoints):
         current_input(InputParameter<DOFs, CustomVector>(dofs, max_number_of_waypoints)),
@@ -136,7 +133,6 @@ public:
         delta_time(delta_time)
     {
     }
-#endif
 
     //! Reset the instance (e.g. to force a new calculation in the next update)
     void reset() {
