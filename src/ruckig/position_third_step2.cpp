@@ -39,20 +39,74 @@ PositionThirdOrderStep2::PositionThirdOrderStep2(double tf, double p0, double v0
 }
 
 bool PositionThirdOrderStep2::time_acc0_acc1_vel(Profile& profile, double vMax, double vMin, double aMax, double aMin, double jMax) {
+    const double ij = 1.0/jMax;
+    const double t0 = (aMax - a0)*ij;
+    const double t2 = aMax*ij;
+    const double t4 = -aMin*ij;
+    const double t6 = (af - aMin)*ij;
+
     // Profile UDDU, Solution 1
-    if ((2*(aMax - aMin) + ad)/jMax < tf) {
-        const double h1 = std::sqrt((a0_p4 + af_p4 - 4*a0_p3*(2*aMax + aMin)/3 - 4*af_p3*(aMax + 2*aMin)/3 + 2*(a0_a0 - af_af)*aMax*aMax + (4*a0*aMax - 2*a0_a0)*(af_af - 2*af*aMin + (aMin - aMax)*aMin + 2*jMax*(aMin*tf - vd)) + 2*af_af*(aMin*aMin + 2*jMax*(aMax*tf - vd)) + 4*jMax*(2*aMin*(af*vd + jMax*g1) + (aMax*aMax - aMin*aMin)*vd + jMax*vd_vd) + 8*aMax*jMax_jMax*(pd - tf*vf))/(aMax*aMin) + 4*af_af + 2*a0_a0 + (4*af + aMax - aMin)*(aMax - aMin) + 4*jMax*(aMin - aMax + jMax*tf - 2*af)*tf) * std::abs(jMax)/jMax;
+    //
+    // Four of the seven phase times are fixed by the acceleration limits: the
+    // profile jerks up to aMax, holds it, jerks to zero, holds zero
+    // acceleration, jerks to aMin, holds it, and jerks to af. Only the three
+    // plateau lengths t1, t3 and t5 are free, and two of the three constraints
+    // are linear in them -- the total time, and the total velocity change, whose
+    // only dependence is aMax*t1 + aMin*t5. So parameterising by u = aMax*t1
+    // makes t5 and t3 linear in u and leaves one quadratic for the position.
+    //
+    // Solving that quadratic is what the single square root below is. Ruckig
+    // used to clear the root out of the position equation instead, which raises
+    // the coefficients to the fourth power of the accelerations and needs the
+    // pre-computed a0^3, a0^4, af^3 and af^4; the form here needs none of them.
+    // Taking u rather than the plateau velocity as the unknown also keeps t1
+    // proportional to the root, so a short plateau does not arrive as the
+    // difference of two nearly equal velocities.
+    if (t0 + t2 + t4 + t6 < tf) {
+        const double half_ij = 0.5*ij;
+        const double sixth_j = jMax/6;
 
-        profile.t[0] = (-a0 + aMax)/jMax;
-        profile.t[1] = (-(af_af - a0_a0 + 2*aMax*aMax + aMin*(aMin - 2*ad - 3*aMax) + 2*jMax*(aMin*tf - vd)) + aMin*h1)/(2*(aMax - aMin)*jMax);
-        profile.t[2] = aMax/jMax;
-        profile.t[3] = (aMin - aMax + h1)/(2*jMax);
-        profile.t[4] = -aMin/jMax;
-        profile.t[5] = tf - (profile.t[0] + profile.t[1] + profile.t[2] + profile.t[3] + 2*profile.t[4] + af/jMax);
-        profile.t[6] = profile.t[4] + af/jMax;
+        const double v1 = v0 + (aMax*aMax - a0_a0)*half_ij;  // velocity entering the aMax plateau
+        const double zu = aMax*aMax*half_ij;                 // velocity gained shedding aMax
+        const double w = aMin*aMin*half_ij;                  // velocity lost reaching aMin
+        const double vp1 = v1 + zu;                          // plateau velocity if t1 were zero
+        const double vp2 = vf - (af_af*half_ij - 2*w);       // plateau velocity if t5 were zero
 
-        if (profile.check_with_timing<ControlSigns::UDDU, ReachedLimits::ACC0_ACC1_VEL>(tf, jMax, vMax, vMin, aMax, aMin)) {
-            return true;
+        // Distance covered by the two jerk-limited ramps with their plateaus empty,
+        // and the rate at which the aMin plateau adds to it.
+        const double pu = t0*(v0 + t0*(0.5*a0 + t0*sixth_j)) + t2*(v1 + t2*(0.5*aMax - t2*sixth_j));
+        const double rd = t6*(t6*(0.5*aMin + t6*sixth_j) - w) - t4*t4*t4*sixth_j;
+        const double sd = aMin*t6 - w;
+
+        const double ia = 1.0/aMax;
+        const double ib = 1.0/aMin;
+        const double vpd = vp2 - vp1;
+        const double td = (tf - t0 - t2);  // = T + t4 + t6, the time not spent jerking up
+
+        const double A = 0.5*(ib - ia);
+        const double B = td + ia*zu - ib*(sd + vpd);
+        const double C = pu + rd + vp1*td + ib*vpd*(sd + 0.5*vpd) - pd;
+
+        const double disc = B*B - 4*A*C;
+        if (disc >= 0.0) {
+            // The stable pair of roots, neither of which subtracts nearly equal
+            // terms. Of the two, the branch this profile wants is the one with
+            // the longer zero-acceleration phase, hence the smaller u, and the
+            // sign of B says which of the pair that is.
+            const double q = -0.5*(B + std::copysign(std::sqrt(disc), B));
+            const double u = (q == 0.0) ? 0.0 : ((B < 0.0) ? q/A : C/q);
+
+            profile.t[0] = t0;
+            profile.t[1] = u*ia;
+            profile.t[2] = t2;
+            profile.t[4] = t4;
+            profile.t[5] = (vpd - u)*ib;
+            profile.t[6] = t6;
+            profile.t[3] = tf - (t0 + t2 + t4 + t6 + profile.t[1] + profile.t[5]);
+
+            if (profile.check_with_timing<ControlSigns::UDDU, ReachedLimits::ACC0_ACC1_VEL>(tf, jMax, vMax, vMin, aMax, aMin)) {
+                return true;
+            }
         }
     }
 
@@ -141,6 +195,50 @@ bool PositionThirdOrderStep2::time_acc1_vel(Profile& profile, double vMax, doubl
         for (double t: roots) {
             if (t > t_max || t < t_min) {
                 continue;
+            }
+
+            // One Newton step on the position, as the UDDU branch above takes.
+            //
+            // The quartic solved here is that residual up to a constant factor
+            // -- nothing was squared to build it, since `h1` is rational in `t`
+            // -- but its constant coefficient is a difference of fourth powers
+            // of the accelerations over jMax^4, so the root it delivers carries
+            // a relative error the residual itself does not. Evaluating the
+            // residual from the profile and stepping once recovers it, and this
+            // branch is the one that answers almost every problem Step 2
+            // otherwise declines.
+            //
+            // The derivative factors. With A = a0 + jMax*t the peak
+            // acceleration of the first ramp, every dependence on the aMax
+            // plateau cancels and R'(t) = A*((A + aMax)/jMax + 2*t3). A is zero
+            // only at the left end of the search interval, where the profile
+            // degenerates.
+            const double A = a0 + jMax*t;
+            if (std::abs(A) > 16*DBL_EPSILON) {
+                const double h1 = ((a0_a0 - af_af)/2 + jMax_jMax*t*t - jMax*(vd - 2*a0*t))/aMax;
+                const double t2 = A/jMax;
+                const double t3 = tf + (h1 + ad - aMax)/jMax - 2*t;
+                const double t4 = aMax/jMax;
+                const double t5 = -(h1 + aMax)/jMax;
+                const double t6 = t4 - af/jMax;
+
+                const double v1 = v0 + t*(a0 + jMax*t/2);
+                const double vp = v1 + A*A/(2*jMax);
+                const double v5 = vp + aMax*aMax/(2*jMax);
+                const double v6 = v5 + aMax*t5;
+
+                const double orig = t*(v0 + t*(a0/2 + t*jMax/6))
+                                  + t2*(v1 + t2*(A/2 - t2*jMax/6))
+                                  + vp*t3
+                                  + t4*(vp + t4*t4*jMax/6)
+                                  + t5*(v5 + t5*aMax/2)
+                                  + t6*(v6 + t6*(aMax/2 - t6*jMax/6))
+                                  - pd;
+                const double deriv = A*((A + aMax)/jMax + 2*t3);
+
+                if (deriv != 0.0) {
+                    t -= orig / deriv;
+                }
             }
 
             const double h1 = ((a0_a0 - af_af)/2 + jMax_jMax*t*t - jMax*(vd - 2*a0*t))/aMax;
@@ -256,6 +354,125 @@ bool PositionThirdOrderStep2::time_acc0_vel(Profile& profile, double vMax, doubl
     return false;
 }
 
+
+namespace {
+
+//! One point on one of Step 2's velocity-profile equations.
+//!
+//! `Profile::check` needs the closing ramp's length; the search needs the
+//! residual against the target displacement, the residual's slope, and the one
+//! factor of that slope which can change sign over the interval searched.
+struct ProfilePoint {
+    double ramp;
+    double residual;
+    double slope;
+    double turning_factor;
+};
+
+//! Place the one root a residual can have on an interval it is monotone over.
+//!
+//! Newton against the residual, safeguarded by bisection exactly as
+//! `roots::shrink_interval` is, and seeded from a quadratic model at the end
+//! where the residual is smaller. That end is a turning point whenever the piece
+//! has one, so the residual is flat there and its root close by; started from the
+//! middle instead, Newton spends four or five steps converging linearly before
+//! it gets going. Both roots of the model are tried, because at a turning point
+//! the slope is zero up to round-off and which root the stable form of the
+//! quadratic formula returns is then decided by that noise.
+//!
+//! Returns false when the endpoint values do not bracket a root; `root` is only
+//! written when it returns true.
+template<class Evaluate, class Curvature>
+inline bool solve_monotone_piece(double a, const ProfilePoint& at_a, double b, const ProfilePoint& at_b,
+                                 const Evaluate& evaluate, const Curvature& curvature_at, double& root) {
+    if (at_a.residual == 0.0) {
+        root = a;
+        return true;
+    }
+    if (at_b.residual == 0.0) {
+        root = b;
+        return true;
+    }
+    if (!(at_a.residual * at_b.residual < 0.0)) {
+        return false;
+    }
+
+    double low = a;
+    double high = b;
+    if (at_a.residual > 0.0) {
+        std::swap(low, high);
+    }
+
+    double t = (a + b)/2;
+    {
+        const bool nearer_at_a = std::abs(at_a.residual) < std::abs(at_b.residual);
+        const double end = nearer_at_a ? a : b;
+        const ProfilePoint& at_end = nearer_at_a ? at_a : at_b;
+
+        const double curvature = curvature_at(end, at_end);
+        const double discriminant = at_end.slope*at_end.slope - 2*curvature*at_end.residual;
+        if (discriminant >= 0.0) {
+            const double denominator = at_end.slope + std::copysign(std::sqrt(discriminant), at_end.slope);
+            if (denominator != 0.0) {
+                const double near_root = end - 2*at_end.residual/denominator;
+                if ((near_root - a)*(near_root - b) < 0.0) {
+                    t = near_root;
+                } else if (curvature != 0.0) {
+                    const double far_root = end - denominator/curvature;
+                    if ((far_root - a)*(far_root - b) < 0.0) {
+                        t = far_root;
+                    }
+                }
+            }
+        }
+    }
+
+    double step_before = std::abs(b - a);
+    double step = step_before;
+    ProfilePoint here = evaluate(t);
+    for (size_t iteration = 0; iteration < 64; ++iteration) {
+        if ((((t - high)*here.slope - here.residual) * ((t - low)*here.slope - here.residual) > 0.0)
+            || (std::abs(2*here.residual) > std::abs(step_before*here.slope))) {
+            step_before = step;
+            step = (high - low)/2;
+            // The bisection safeguard has no smallness of its own to stop on;
+            // it only ever runs when the bracket has collapsed onto the root.
+            if (std::abs(step) < roots::tolerance) {
+                break;
+            }
+            t = low + step;
+            if (low == t) {
+                break;
+            }
+        } else {
+            step_before = step;
+            step = here.residual/here.slope;
+            // Converged: the coming Newton step is below the tolerance, so
+            // the current point is already as good as the next one would be,
+            // and `here` still belongs to it.
+            if (std::abs(step) < roots::tolerance) {
+                break;
+            }
+            t -= step;
+        }
+
+        here = evaluate(t);
+        if (std::isnan(here.residual)) {
+            return false;
+        }
+        if (here.residual < 0.0) {
+            low = t;
+        } else {
+            high = t;
+        }
+    }
+
+    root = t;
+    return true;
+}
+
+} // namespace
+
 bool PositionThirdOrderStep2::time_vel(Profile& profile, double vMax, double vMin, double aMax, double aMin, double jMax) {
     const double tz_min = std::max(0.0, -a0/jMax);
     const double tz_max = std::min((tf - a0/jMax)/2, (aMax - a0)/jMax);
@@ -295,86 +512,152 @@ bool PositionThirdOrderStep2::time_vel(Profile& profile, double vMax, double vMi
         }
 
     } else {
-        const double p1 = af_af - 2*jMax*(-2*af*tf + jMax*tf_tf + 3*vd);
-        const double ph1 = af_p3 - 3*jMax_jMax*g1 - 3*af*jMax*vd;
-        const double ph2 = af_p4 + 8*af_p3*jMax*tf + 12*jMax*(3*jMax*vd_vd - af_af*vd + 2*af*jMax*(g1 - tf*vd) - 2*jMax_jMax*tf*g1);
-        const double ph3 = a0*(af - jMax*tf);
-        const double ph4 = jMax*(-ad + jMax*tf);
+        // The equation this branch solves is that the distance the profile
+        // covers equals `pd`, as a function of the length `t` of its first jerk
+        // phase. Ruckig's other branches clear the square root out of that
+        // equation, which turns it into a fifth-order polynomial, and then
+        // isolate the polynomial's roots. This one solves it as it stands.
+        //
+        // That is possible because the residual's derivative factors:
+        //
+        //     R'(t) = -(a0 + jMax*t) * G(t),   G(t) = 3*(h1 + t) - 2*tf + (a0 + 2*af)/jMax
+        //
+        // and each factor is easy to place. `a0 + jMax*t` vanishes at
+        // `-a0/jMax`, which is at or below `tz_min`, so on the search interval
+        // it keeps the sign of jMax. And `h1` is the square root of a quadratic
+        // whose vertex is also at `-a0/jMax`, so `h1` only increases over the
+        // interval and `G` is strictly increasing: it has at most one zero, and
+        // clearing its square root gives that zero from a *linear* equation.
+        //
+        // So the residual has at most one turning point, the interval splits
+        // into at most two pieces on which it is monotone, and a sign change
+        // across a piece both proves a root is there and confines it. Nothing
+        // can be missed that the polynomial search would have found: the roots
+        // it has that this does not are the ones belonging to the other branch
+        // of the square root, which build a profile `Profile::check` rejects.
+        //
+        // What this replaces, per call: five polynomial coefficients over ten
+        // divisions, two derivative arrays, a quartic solved in closed form
+        // through `acos` or `cbrt`, and the isolation scan with its bracketed
+        // Newton. What it costs: four square roots, three divisions and about
+        // five Newton steps.
 
-        // Find root of 5th order polynom
-        std::array<double, 6> polynom;
-        polynom[0] = 1.0;
-        polynom[1] = (15*a0_a0 + af_af + 4*af*jMax*tf - 16*ph3 - 2*jMax*(jMax*tf_tf + 3*vd))/(4*ph4);
-        polynom[2] = (29*a0_p3 - 2*af_p3 - 33*a0*ph3 + 6*jMax_jMax*g1 + 6*af*jMax*vd + 6*a0*p1)/(6*jMax*ph4);
-        polynom[3] = (61*a0_p4 - 76*a0_a0*ph3 - 16*a0*ph1 + 30*a0_a0*p1 + ph2)/(24*jMax_jMax*ph4);
-        polynom[4] = (a0*(7*a0_p4 - 10*a0_a0*ph3 - 4*a0*ph1 + 6*a0_a0*p1 + ph2))/(12*jMax_jMax*jMax*ph4);
-        polynom[5] = (7*a0_p6 + af_p6 - 12*a0_p4*ph3 + 48*af_p3*jMax_jMax*g1 - 8*a0_p3*ph1 - 72*jMax_jMax*jMax*(jMax*g1*g1 + vd_vd*vd + 2*af*g1*vd) - 6*af_p4*jMax*vd + 36*af_af*jMax_jMax*vd_vd + 9*a0_p4*p1 + 3*a0_a0*ph2)/(144*jMax_jMax*jMax_jMax*ph4);
+        const double h_sum = (a0_a0 + af_af)/(2*jMax_jMax);
+        const double a0_over_jMax = a0/jMax;
+        const double turning_offset = (a0 + 2*af)/jMax - 2*tf;
 
-        auto deriv = roots::poly_monic_derivative(polynom);
-        auto dderiv = roots::poly_derivative(deriv);
+        // The residual collected by powers of t and of the closing ramp. Written
+        // out as it stands it is forty-odd operations, and the Newton iteration
+        // evaluates it half a dozen times per call; collected once it is two
+        // Horner chains. The coefficients below are the exact ones -- every
+        // factor of 12*jMax^2 divides out.
+        const double residual_0 = -pd - (a0_p3 + 2*af_p3 + 3*a0_a0*af)/(6*jMax_jMax) + a0_a0*tf/(2*jMax) + af*vd/jMax + tf*v0;
+        const double residual_1 = 2*a0*tf - a0*(2*af + a0)/jMax;
+        const double residual_2 = jMax*tf - 2*a0 - af;
+        const double ramp_0 = vd - (a0_a0 + af_af)/(2*jMax);
+        const double ramp_1 = -2*a0;
 
-        // Solve 4th order derivative analytically
-        auto d_extremas = roots::solve_quart_monic(deriv[1], deriv[2], deriv[3], deriv[4]);
+        //! The length of the closing ramp. Clamped at zero because `t_lo` below
+        //! is where the argument crosses zero and computing that point rounds,
+        //! so the argument comes out negative there about half the time. Zero is
+        //! its value in the limit, and it is positive everywhere else on the
+        //! interval, so the clamp only ever supplies that limit.
+        const auto ramp_length = [&](double t) {
+            return std::sqrt(std::max(0.0, h_sum + (2*a0*t + jMax*t*t - vd)/jMax));
+        };
 
-        double tz_current {tz_min};
+        const auto evaluate = [&](double t) {
+            const double ramp = ramp_length(t);
+            const double residual = residual_0 + t*(residual_1 + t*(residual_2 - jMax*t))
+                                  + ramp*(ramp_0 + t*(ramp_1 - jMax*t));
+            const double turning_factor = 3*(ramp + t) + turning_offset;
+            return ProfilePoint {ramp, residual, -(a0 + jMax*t)*turning_factor, turning_factor};
+        };
 
-        const auto check_root = [&](double t) {
-            // Single Newton step (regarding pd)
-            {
-                const double h1 = std::sqrt((a0_a0 + af_af)/(2*jMax_jMax) + (2*a0*t + jMax*t*t - vd)/jMax);
-                const double orig = -pd - (2*a0_p3 + 4*af_p3 + 24*a0*jMax*t*(af + jMax*(h1 + t - tf)) + 6*a0_a0*(af + jMax*(2*t - tf)) + 6*(a0_a0 + af_af)*jMax*h1 + 12*af*jMax*(jMax*t*t - vd) + 12*jMax_jMax*(jMax*t*t*(h1 + t - tf) - tf*v0 - h1*vd))/(12*jMax_jMax);
-                const double deriv_newton = -(a0 + jMax*t)*(3*(h1 + t) - 2*tf + (a0 + 2*af)/jMax);
-                if (!std::isnan(orig) && !std::isnan(deriv_newton) && std::abs(deriv_newton) > DBL_EPSILON) {
-                    t -= orig / deriv_newton;
-                }
-            }
+        //! R'' = -jMax*G - (a0 + jMax*t)*G', with G' = 3*(h1' + 1) and
+        //! h1' = (a0 + jMax*t)/(jMax*h1).
+        const auto curvature_at = [&](double t, const ProfilePoint& at_t) {
+            const double acceleration = a0 + jMax*t;
+            return -jMax*at_t.turning_factor - acceleration*3*(acceleration/(jMax*at_t.ramp) + 1);
+        };
 
-            if (t > tf || std::isnan(t)) {
-                return false;
-            }
-
-            const double h1 = std::sqrt((a0_a0 + af_af)/(2*jMax_jMax) + (t*(2*a0 + jMax*t) - vd)/jMax);
-
+        const auto build_and_check = [&](double t, double ramp) {
             profile.t[0] = t;
             profile.t[1] = 0;
-            profile.t[2] = t + a0/jMax;
-            profile.t[3] = tf - 2*(t + h1) - (a0 + af)/jMax;
-            profile.t[4] = h1;
+            profile.t[2] = t + a0_over_jMax;
+            profile.t[3] = tf - 2*(t + ramp) - (a0 + af)/jMax;
+            profile.t[4] = ramp;
             profile.t[5] = 0;
-            profile.t[6] = h1 + af/jMax;
+            profile.t[6] = ramp + af/jMax;
 
             return profile.check_with_timing<ControlSigns::UDDU, ReachedLimits::VEL>(tf, jMax, vMax, vMin, aMax, aMin);
         };
 
-        for (double tz: d_extremas) {
-            if (tz >= tz_max) {
-                continue;
+        const auto try_piece = [&](double a, const ProfilePoint& at_a, double b, const ProfilePoint& at_b) {
+            double root;
+            if (!solve_monotone_piece(a, at_a, b, at_b, evaluate, curvature_at, root)) {
+                return false;
             }
+            if (root > tf || std::isnan(root)) {
+                return false;
+            }
+            return build_and_check(root, ramp_length(root));
+        };
 
-            const double orig = roots::poly_eval(deriv, tz);
-            if (std::abs(orig) > roots::tolerance) {
-                tz -= orig / roots::poly_eval(dderiv, tz);
+        // `h1` is real from here on: the quadratic under it increases over the
+        // interval, so it has at most one crossing to step over.
+        double t_lo = tz_min;
+        {
+            const double under = (a0_a0 - af_af)/(2*jMax_jMax) + vd/jMax;
+            if (under > 0.0) {
+                t_lo = std::max(t_lo, std::sqrt(under) - a0_over_jMax);
             }
-
-            const double val_new = roots::poly_eval(polynom, tz);
-            if (std::abs(val_new) < 64 * std::abs(roots::poly_eval(dderiv, tz)) * roots::tolerance) {
-                if (check_root(tz)) {
-                    return true;
-                }
-            } else if (roots::poly_eval(polynom, tz_current) * val_new < 0) {
-                if (check_root(roots::shrink_interval(polynom, tz_current, tz))) {
-                    return true;
-                }
-            }
-            tz_current = tz;
         }
-        const double val_max = roots::poly_eval(polynom, tz_max);
-        if (roots::poly_eval(polynom, tz_current) * val_max < 0) {
-            if (check_root(roots::shrink_interval(polynom, tz_current, tz_max))) {
+
+        if (t_lo < tz_max) {
+            const ProfilePoint at_lo = evaluate(t_lo);
+            const ProfilePoint at_hi = evaluate(tz_max);
+
+            // Where the residual turns, if it turns inside the interval. The
+            // turning factor is zero there, and squaring that away leaves a
+            // linear equation -- except when its coefficient vanishes, which is
+            // the degenerate `tf == ad/jMax`. Bisection covers that: the factor
+            // is monotone, so nothing can go wrong, and it is the difference
+            // between splitting the interval correctly and searching a piece the
+            // residual is not monotone on.
+            double t_turn = tz_max;
+            ProfilePoint at_turn = at_hi;
+            if (at_lo.turning_factor < 0.0 && at_hi.turning_factor > 0.0) {
+                const double k = -turning_offset;
+                const double denominator = 18*a0_over_jMax + 6*k;
+                double candidate = (denominator != 0.0) ? (k*k - 9*(h_sum - vd/jMax))/denominator : tz_max;
+
+                if (!(candidate > t_lo && candidate < tz_max)) {
+                    double low = t_lo, high = tz_max;
+                    for (size_t iteration = 0; iteration < 64; ++iteration) {
+                        const double middle = (low + high)/2;
+                        if (middle == low || middle == high) {
+                            break;
+                        }
+                        if (evaluate(middle).turning_factor < 0.0) {
+                            low = middle;
+                        } else {
+                            high = middle;
+                        }
+                    }
+                    candidate = low;
+                }
+
+                if (candidate > t_lo && candidate < tz_max) {
+                    t_turn = candidate;
+                    at_turn = evaluate(candidate);
+                }
+            }
+
+            if (try_piece(t_lo, at_lo, t_turn, at_turn)) {
                 return true;
             }
-        } else if (std::abs(val_max) < 8 * DBL_EPSILON) {
-            if (check_root(tz_max)) {
+            if (t_turn < tz_max && try_piece(t_turn, at_turn, tz_max, at_hi)) {
                 return true;
             }
         }
@@ -382,104 +665,117 @@ bool PositionThirdOrderStep2::time_vel(Profile& profile, double vMax, double vMi
 
     // Profile UDUD
     {
-        const double ph1 = af_af - 2*jMax*(2*af*tf + jMax*tf_tf - 3*vd);
-        const double ph2 = af_p3 - 3*jMax_jMax*g1 + 3*af*jMax*vd;
-        const double ph3 = 2*jMax*tf*g1 + 3*vd_vd;
-        const double ph4 = af_p4 - 8*af_p3*jMax*tf + 12*jMax*(jMax*ph3 + af_af*vd + 2*af*jMax*(g1 - tf*vd));
-        const double ph5 = af + jMax*tf;
+        // Solved directly as well, on the same grounds as the UDDU branch, but
+        // one step further. The derivative factors the same way,
+        //
+        //     R'(t) = (a0 + jMax*t) * G(t) / jMax,
+        //     G(t)  = 2*(af + jMax*tf) - 3*jMax*(h1 + t) - a0
+        //
+        // and again the first factor cannot change sign over the interval. What
+        // differs is that `h1` is here the square root of a *concave* quadratic,
+        // so `h1` decreases and `G` is not monotone. It has one interior
+        // extremum -- where `h1' = -1`, which clears to a quadratic -- and so at
+        // most two zeros, which clear to a quadratic too. Three monotone pieces
+        // at most, instead of the sixth-order polynomial, its two derivative
+        // arrays, a quartic, and one bracketed Newton per extremum on top of one
+        // per root.
 
-        // Find root of 6th order polynom
-        std::array<double, 7> polynom;
-        polynom[0] = 1.0;
-        polynom[1] = (5*a0 - ph5)/jMax;
-        polynom[2] = (39*a0_a0 - ph1 - 16*a0*ph5)/(4*jMax_jMax);
-        polynom[3] = (55*a0_p3 - 33*a0_a0*ph5 - 6*a0*ph1 + 2*ph2)/(6*jMax_jMax*jMax);
-        polynom[4] = (101*a0_p4 + ph4 - 76*a0_p3*ph5 - 30*a0_a0*ph1 + 16*a0*ph2)/(24*jMax_jMax*jMax_jMax);
-        polynom[5] = (a0*(11*a0_p4 + ph4 - 10*a0_p3*ph5 - 6*a0_a0*ph1 + 4*a0*ph2))/(12*jMax_jMax*jMax_jMax*jMax);
-        polynom[6] = (11*a0_p6 - af_p6 - 12*a0_p5*ph5 - 48*af_p3*jMax_jMax*g1 - 9*a0_p4*ph1 + 72*jMax_jMax*jMax*(jMax*g1*g1 - vd_vd*vd - 2*af*g1*vd) - 6*af_p4*jMax*vd - 36*af_af*jMax_jMax*vd_vd + 8*a0_p3*ph2 + 3*a0_a0*ph4)/(144*jMax_jMax*jMax_jMax*jMax_jMax);
+        const double h_diff = (af_af - a0_a0)/(2*jMax_jMax);
+        const double a0_over_jMax = a0/jMax;
+        const double c2 = h_diff + vd/jMax;
 
-        std::array<double, 6> deriv = roots::poly_monic_derivative(polynom);
-        std::array<double, 5> dderiv = roots::poly_monic_derivative(deriv);
+        // Collected by powers, as in the UDDU branch above.
+        const double residual_0 = -pd + (af_p3 - a0_p3)/(6*jMax_jMax) + a0_a0*tf/(2*jMax) + tf*v0;
+        const double residual_1 = 2*a0*tf - a0_a0/jMax;
+        const double residual_2 = jMax*tf - 2*a0;
 
-        double dd_tz_current {tz_min};
-        roots::Set<std::pair<double, double>, 6> dd_tz_intervals;
+        const auto ramp_length = [&](double t) {
+            return std::sqrt(std::max(0.0, h_diff - ((2*a0 + jMax*t)*t - vd)/jMax));
+        };
 
-        auto dd_extremas = roots::solve_quart_monic(dderiv[1], dderiv[2], dderiv[3], dderiv[4]);
-        for (double tz: dd_extremas) {
-            if (tz >= tz_max) {
-                continue;
-            }
+        const auto evaluate = [&](double t) {
+            const double ramp = ramp_length(t);
+            const double residual = residual_0 + t*(residual_1 + t*(residual_2 - jMax*t))
+                                  + ramp*ramp*(jMax*ramp - af);
+            const double turning_factor = 2*(af + jMax*tf) - 3*jMax*(ramp + t) - a0;
+            return ProfilePoint {ramp, residual, (a0 + jMax*t)*turning_factor/jMax, turning_factor};
+        };
 
-            const double orig = roots::poly_eval(dderiv, tz);
-            if (std::abs(orig) > roots::tolerance) {
-                tz -= orig / roots::poly_eval(roots::poly_derivative(dderiv), tz);
-            }
+        //! R'' = G - 3*(a0 + jMax*t)*(1 - (a0 + jMax*t)/(jMax*h1)), from
+        //! G' = -3*jMax*(h1' + 1) with h1' = -(a0 + jMax*t)/(jMax*h1).
+        const auto curvature_at = [&](double t, const ProfilePoint& at_t) {
+            const double acceleration = a0 + jMax*t;
+            return at_t.turning_factor - 3*acceleration*(1 - acceleration/(jMax*at_t.ramp));
+        };
 
-            if (roots::poly_eval(deriv, dd_tz_current) * roots::poly_eval(deriv, tz) < 0) {
-                dd_tz_intervals.insert({dd_tz_current, tz});
-            }
-            dd_tz_current = tz;
-        }
-        if (roots::poly_eval(deriv, dd_tz_current) * roots::poly_eval(deriv, tz_max) < 0) {
-            dd_tz_intervals.insert({dd_tz_current, tz_max});
-        }
-
-        double tz_current {tz_min};
-
-        const auto check_root = [&](double t) {
-            // Double Newton step (regarding pd)
-            {
-                double h1 = std::sqrt((af_af - a0_a0)/(2*jMax_jMax) - ((2*a0 + jMax*t)*t - vd)/jMax);
-                double orig = -pd + (af_p3 - a0_p3 + 3*a0_a0*jMax*(tf - 2*t))/(6*jMax_jMax) + (2*a0 + jMax*t)*t*(tf - t) + (jMax*h1 - af)*h1*h1 + tf*v0;
-                double deriv_newton = (a0 + jMax*t)*(2*(af + jMax*tf) - 3*jMax*(h1 + t) - a0)/jMax;
-
-                t -= orig / deriv_newton;
-
-                h1 = std::sqrt((af_af - a0_a0)/(2*jMax_jMax) - ((2*a0 + jMax*t)*t - vd)/jMax);
-                orig = -pd + (af_p3 - a0_p3 + 3*a0_a0*jMax*(tf - 2*t))/(6*jMax_jMax) + (2*a0 + jMax*t)*t*(tf - t) + (jMax*h1 - af)*h1*h1 + tf*v0;
-                if (std::abs(orig) > 1e-9) {
-                    deriv_newton = (a0 + jMax*t)*(2*(af + jMax*tf) - 3*jMax*(h1 + t) - a0)/jMax;
-
-                    t -= orig / deriv_newton;
-                }
-            }
-
-            const double h1 = std::sqrt((af_af - a0_a0)/(2*jMax_jMax) - ((2*a0 + jMax*t)*t - vd)/jMax);
-
+        const auto build_and_check = [&](double t, double ramp) {
             profile.t[0] = t;
             profile.t[1] = 0;
-            profile.t[2] = t + a0/jMax;
-            profile.t[3] = tf - 2*(t + h1) + ad/jMax;
-            profile.t[4] = h1;
+            profile.t[2] = t + a0_over_jMax;
+            profile.t[3] = tf - 2*(t + ramp) + ad/jMax;
+            profile.t[4] = ramp;
             profile.t[5] = 0;
-            profile.t[6] = h1 - af/jMax;
+            profile.t[6] = ramp - af/jMax;
 
             return profile.check_with_timing<ControlSigns::UDUD, ReachedLimits::VEL>(tf, jMax, vMax, vMin, aMax, aMin);
         };
 
-        for (auto interval: dd_tz_intervals) {
-            const double tz = roots::shrink_interval(deriv, interval.first, interval.second);
-
-            if (tz >= tz_max) {
-                continue;
+        const auto try_piece = [&](double a, const ProfilePoint& at_a, double b, const ProfilePoint& at_b) {
+            double root;
+            if (!solve_monotone_piece(a, at_a, b, at_b, evaluate, curvature_at, root)) {
+                return false;
             }
+            if (std::isnan(root)) {
+                return false;
+            }
+            return build_and_check(root, ramp_length(root));
+        };
 
-            const double p_val = roots::poly_eval(polynom, tz);
-            if (std::abs(p_val) < 64 * std::abs(roots::poly_eval(dderiv, tz)) * roots::tolerance) {
-                if (check_root(tz)) {
-                    return true;
+        // Where `h1` is real: the quadratic under it is concave with its vertex
+        // at or below `tz_min`, so it only falls over the interval and the
+        // domain is an interval too.
+        const double under = a0_over_jMax*a0_over_jMax + c2;
+        if (under >= 0.0) {
+            const double t_hi = std::min(tz_max, std::sqrt(under) - a0_over_jMax);
+
+            if (tz_min < t_hi) {
+                // The zeros of the turning factor, of which the interval can
+                // hold two. Clearing its square root admits the ones that would
+                // need a negative `h1`, so those are dropped.
+                double bounds[4];
+                ProfilePoint values[4];
+                int count = 0;
+
+                bounds[count] = tz_min;
+                values[count] = evaluate(tz_min);
+                ++count;
+
+                {
+                    const double m = (2*(af + jMax*tf) - a0)/(3*jMax);
+                    const double linear = m - a0_over_jMax;
+                    const double discriminant = linear*linear - 2*(m*m - c2);
+                    if (discriminant >= 0.0) {
+                        const double offset = std::sqrt(discriminant);
+                        const double candidates[2] = {(linear - offset)/2, (linear + offset)/2};
+                        for (const double candidate: candidates) {
+                            if (candidate > bounds[count-1] && candidate < t_hi && m >= candidate) {
+                                bounds[count] = candidate;
+                                values[count] = evaluate(candidate);
+                                ++count;
+                            }
+                        }
+                    }
                 }
 
-            } else if (roots::poly_eval(polynom, tz_current) * p_val < 0) {
-                if (check_root(roots::shrink_interval(polynom, tz_current, tz))) {
-                    return true;
+                bounds[count] = t_hi;
+                values[count] = evaluate(t_hi);
+                ++count;
+
+                for (int piece = 0; piece + 1 < count; ++piece) {
+                    if (try_piece(bounds[piece], values[piece], bounds[piece+1], values[piece+1])) {
+                        return true;
+                    }
                 }
-            }
-            tz_current = tz;
-        }
-        if (roots::poly_eval(polynom, tz_current) * roots::poly_eval(polynom, tz_max) < 0) {
-            if (check_root(roots::shrink_interval(polynom, tz_current, tz_max))) {
-                return true;
             }
         }
     }

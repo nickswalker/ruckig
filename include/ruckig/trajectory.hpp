@@ -132,8 +132,17 @@ class Trajectory {
                 continue;
             }
 
-            const auto index_dof_ptr = std::upper_bound(p.t_sum.begin(), p.t_sum.end(), t_diff_dof);
-            const size_t index_dof = std::distance(p.t_sum.begin(), index_dof_ptr);
+            // The phase to integrate from is the one whose cumulative time is
+            // the first above t_diff_dof, which for a sorted array is the count
+            // of entries at or below it. Over seven entries counting them beats
+            // a binary search: the comparisons are independent and vectorize,
+            // where the search's three branches depend on the data and mispredict.
+            // The test above leaves t_diff_dof below the last entry, so the count
+            // is at most six and indexes p, v and a within bounds.
+            size_t index_dof = 0;
+            for (size_t i = 0; i < p.t_sum.size(); ++i) {
+                index_dof += (p.t_sum[i] <= t_diff_dof);
+            }
 
             if (index_dof > 0) {
                 t_diff_dof -= p.t_sum[index_dof - 1];

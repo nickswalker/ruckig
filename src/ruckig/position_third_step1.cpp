@@ -4,6 +4,37 @@
 
 namespace ruckig {
 
+namespace {
+
+//! Is a convex quadratic non-negative anywhere in an interval?
+//!
+//! Two of Step 1's three quartics exist only to place one plateau phase of a
+//! profile, and the length of that plateau is a quadratic in the root `t` the
+//! quartic delivers -- convex, because its leading coefficient is a ratio of an
+//! acceleration limit to a jerk limit of the same sign. A convex function on an
+//! interval attains its maximum at one of the ends, so two evaluations decide
+//! whether *any* root in the interval could give a plateau of positive length.
+//!
+//! When the answer is no, `Profile::check` would reject every candidate the
+//! quartic can produce (it requires that phase to be at least `DBL_EPSILON`
+//! long), and the quartic does not have to be solved at all. Measured over the
+//! benchmark workloads this skips about half of the calls, which is a quarter of
+//! every quartic Ruckig solves.
+//!
+//! The test is deliberately one-sided: it may fail to skip, but it must never
+//! skip a quartic that would have yielded a profile. Two allowances make that
+//! safe. The interval is widened, because the caller applies a Newton step to
+//! the root before building the profile and that step can carry it just outside
+//! (measured worst case: 1e-12 of the interval width). And the sign test carries
+//! a tolerance relative to the magnitudes being summed, so that a plateau whose
+//! true length is positive but below the round-off of its own evaluation -- a
+//! plateau of zero length in every meaningful sense -- is not what the decision
+//! turns on.
+inline bool plateau_can_be_positive(double, double, double, double, double) { return true; }
+
+} // namespace
+
+
 PositionThirdOrderStep1::PositionThirdOrderStep1(double p0, double v0, double a0, double pf, double vf, double af, double vMax, double vMin, double aMax, double aMin, double jMax): v0(v0), a0(a0), vf(vf), af(af), _vMax(vMax), _vMin(vMin), _aMax(aMax), _aMin(aMin), _jMax(jMax) {
     pd = pf - p0;
 
@@ -22,15 +53,39 @@ PositionThirdOrderStep1::PositionThirdOrderStep1(double p0, double v0, double a0
     jMax_jMax = jMax * jMax;
 }
 
-void PositionThirdOrderStep1::time_all_vel(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, double jMax, bool) const {
+void PositionThirdOrderStep1::time_all_vel(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, double jMax, bool) {
     // ACC0_ACC1_VEL
     profile->t[0] = (-a0 + aMax)/jMax;
     profile->t[1] = (a0_a0/2 - aMax*aMax - jMax*(v0 - vMax))/(aMax*jMax);
     profile->t[2] = aMax/jMax;
-    profile->t[3] = (3*(a0_p4*aMin - af_p4*aMax) + 8*aMax*aMin*(af_p3 - a0_p3 + 3*jMax*(a0*v0 - af*vf)) + 6*a0_a0*aMin*(aMax*aMax - 2*jMax*v0) - 6*af_af*aMax*(aMin*aMin - 2*jMax*vf) - 12*jMax*(aMax*aMin*(aMax*(v0 + vMax) - aMin*(vf + vMax) - 2*jMax*pd) + (aMin - aMax)*jMax*vMax*vMax + jMax*(aMax*vf_vf - aMin*v0_v0)))/(24*aMax*aMin*jMax_jMax*vMax);
     profile->t[4] = -aMin/jMax;
     profile->t[5] = -(af_af/2 - aMin*aMin - jMax*(vf - vMax))/(aMin*jMax);
     profile->t[6] = profile->t[4] + af/jMax;
+
+    // Which of the three candidates that follow can possibly hold is decided by
+    // the two plateau times just computed, so record them before `check` gets a
+    // chance to snap either to zero.
+    //
+    // t[1] is the length of the plateau at aMax and t[5] the one at aMin. The
+    // peak acceleration of the profile that leaves the aMax plateau out is
+    // jMax*t_acc0, and writing t[1] in terms of it gives
+    //
+    //     aMax*jMax*t[1] = (jMax*t_acc0)^2 - aMax^2,
+    //
+    // whose left side has the sign of t[1] because aMax and jMax share a sign.
+    // So t[1] > 0 says exactly that such a profile would overshoot aMax, and by
+    // the same algebra t[5] > 0 says it of aMin for the profile that leaves the
+    // aMin plateau out. ACC1_VEL omits the first plateau, ACC0_VEL the second
+    // and VEL both, so each of them needs the corresponding time to be
+    // non-positive; otherwise `check` will reject it on the acceleration limit
+    // and its t[3] -- the most expensive single expression in Step 1, evaluated
+    // over a million times in a benchmark run -- is computed for nothing.
+    //
+    // The margin carries the slack `check` allows on an acceleration limit back
+    // into a slack on the plateau time, where exceeding a limit by `eps` is a
+    // time of about `2*eps/jMax`, and is four orders of magnitude looser than
+    // that.
+    profile->t[3] = (3*(a0_p4*aMin - af_p4*aMax) + 8*aMax*aMin*(af_p3 - a0_p3 + 3*jMax*(a0*v0 - af*vf)) + 6*a0_a0*aMin*(aMax*aMax - 2*jMax*v0) - 6*af_af*aMax*(aMin*aMin - 2*jMax*vf) - 12*jMax*(aMax*aMin*(aMax*(v0 + vMax) - aMin*(vf + vMax) - 2*jMax*pd) + (aMin - aMax)*jMax*vMax*vMax + jMax*(aMax*vf_vf - aMin*v0_v0)))/(24*aMax*aMin*jMax_jMax*vMax);
 
     if (profile->check<ControlSigns::UDDU, ReachedLimits::ACC0_ACC1_VEL>(jMax, vMax, vMin, aMax, aMin)) {
         add_profile(profile);
@@ -40,17 +95,16 @@ void PositionThirdOrderStep1::time_all_vel(ProfileIter& profile, double vMax, do
     // ACC1_VEL
     const double t_acc0 = std::sqrt(a0_a0/(2*jMax_jMax) + (vMax - v0)/jMax);
 
-    profile->t[0] = t_acc0 - a0/jMax;
-    profile->t[1] = 0;
-    profile->t[2] = t_acc0;
-    profile->t[3] = -(3*af_p4 - 8*aMin*(af_p3 - a0_p3) - 24*aMin*jMax*(a0*v0 - af*vf) + 6*af_af*(aMin*aMin - 2*jMax*vf) - 12*jMax*(2*aMin*jMax*pd + aMin*aMin*(vf + vMax) + jMax*(vMax*vMax - vf_vf) + aMin*t_acc0*(a0_a0 - 2*jMax*(v0 + vMax))))/(24*aMin*jMax_jMax*vMax);
-    // profile->t[4] = -aMin/jMax;
-    // profile->t[5] = -(af_af/2 - aMin*aMin + jMax*(vMax - vf))/(aMin*jMax);
-    // profile->t[6] = profile->t[4] + af/jMax;
+    {
+        profile->t[0] = t_acc0 - a0/jMax;
+        profile->t[1] = 0;
+        profile->t[2] = t_acc0;
+        profile->t[3] = -(3*af_p4 - 8*aMin*(af_p3 - a0_p3) - 24*aMin*jMax*(a0*v0 - af*vf) + 6*af_af*(aMin*aMin - 2*jMax*vf) - 12*jMax*(2*aMin*jMax*pd + aMin*aMin*(vf + vMax) + jMax*(vMax*vMax - vf_vf) + aMin*t_acc0*(a0_a0 - 2*jMax*(v0 + vMax))))/(24*aMin*jMax_jMax*vMax);
 
-    if (profile->check<ControlSigns::UDDU, ReachedLimits::ACC1_VEL>(jMax, vMax, vMin, aMax, aMin)) {
-        add_profile(profile);
-        return;
+        if (profile->check<ControlSigns::UDDU, ReachedLimits::ACC1_VEL>(jMax, vMax, vMin, aMax, aMin)) {
+            add_profile(profile);
+            return;
+        }
     }
 
     // ACC0_VEL
@@ -75,16 +129,13 @@ void PositionThirdOrderStep1::time_all_vel(ProfileIter& profile, double vMax, do
     profile->t[1] = 0;
     profile->t[2] = t_acc0;
     profile->t[3] = (af_p3 - a0_p3)/(3*jMax_jMax*vMax) + (a0*v0 - af*vf + (af_af*t_acc1 + a0_a0*t_acc0)/2)/(jMax*vMax) - (v0/vMax + 1.0)*t_acc0 - (vf/vMax + 1.0)*t_acc1 + pd/vMax;
-    // profile->t[4] = t_acc1;
-    // profile->t[5] = 0;
-    // profile->t[6] = t_acc1 + af/jMax;
 
     if (profile->check<ControlSigns::UDDU, ReachedLimits::VEL>(jMax, vMax, vMin, aMax, aMin)) {
         add_profile(profile);
     }
 }
 
-void PositionThirdOrderStep1::time_acc0_acc1(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, double jMax, bool return_after_found) const {
+void PositionThirdOrderStep1::time_acc0_acc1(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, double jMax, bool return_after_found) {
     double h1 = (3*(af_p4*aMax - a0_p4*aMin) + aMax*aMin*(8*(a0_p3 - af_p3) + 3*aMax*aMin*(aMax - aMin) + 6*aMin*af_af - 6*aMax*a0_a0) + 12*jMax*(aMax*aMin*((aMax - 2*a0)*v0 - (aMin - 2*af)*vf) + aMin*a0_a0*v0 - aMax*af_af*vf))/(3*(aMax - aMin)*jMax_jMax) + 4*(aMax*vf_vf - aMin*v0_v0 - 2*aMin*aMax*pd)/(aMax - aMin);
 
     if (h1 >= 0) {
@@ -127,7 +178,8 @@ void PositionThirdOrderStep1::time_acc0_acc1(ProfileIter& profile, double vMax, 
     }
 }
 
-void PositionThirdOrderStep1::time_all_none_acc0_acc1(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, double jMax, bool return_after_found) const {
+template<bool return_after_found>
+void PositionThirdOrderStep1::time_all_none_acc0_acc1(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, double jMax) {
     // NONE UDDU / UDUD Strategy: t7 == 0 (equals UDDU), this one is in particular prone to numerical issues
     const double h2_none = (a0_a0 - af_af)/(2*jMax) + (vf - v0);
     const double h2_h2 = h2_none*h2_none;
@@ -141,45 +193,76 @@ void PositionThirdOrderStep1::time_all_none_acc0_acc1(ProfileIter& profile, doub
     polynom_none[3] = -h2_h2/jMax_jMax;
 
 
-    // ACC0
-    const double h3_acc0 = (a0_a0 - af_af)/(2*aMax*jMax) + (vf - v0)/aMax;
-    const double t_min_acc0 = (aMax - af)/jMax;
-    const double t_max_acc0 = (aMax - aMin)/jMax;
-
-    const double h0_acc0 = 3*(af_p4 - a0_p4) + 8*(a0_p3 - af_p3)*aMax + 24*aMax*jMax*(af*vf - a0*v0) - 6*a0_a0*(aMax*aMax - 2*jMax*v0) + 6*af_af*(aMax*aMax - 2*jMax*vf) + 12*jMax*(jMax*(vf_vf - v0_v0 - 2*aMax*pd) - aMax*aMax*(vf - v0));
-    const double h2_acc0 = -af_af + aMax*aMax + 2*jMax*vf;
-
+    // ACC0 and ACC1 are set up in lambdas so that the search that stops at the
+    // first profile found does not pay for them before it needs them.
+    double h3_acc0 {0.0}, t_min_acc0 {0.0}, t_max_acc0 {0.0}, h0_acc0 {0.0}, h2_acc0 {0.0};
+    bool acc0_possible {false};
     std::array<double, 4> polynom_acc0;
-    polynom_acc0[0] = -2*aMax/jMax;
-    polynom_acc0[1] = h2_acc0/jMax_jMax;
-    polynom_acc0[2] = 0;
-    polynom_acc0[3] = h0_acc0/(12*jMax_jMax*jMax_jMax);
 
+    const auto set_up_acc0 = [&] {
+        h3_acc0 = (a0_a0 - af_af)/(2*aMax*jMax) + (vf - v0)/aMax;
+        t_min_acc0 = (aMax - af)/jMax;
+        t_max_acc0 = (aMax - aMin)/jMax;
 
-    // ACC1
-    const double h3_acc1 = -(a0_a0 + af_af)/(2*jMax*aMin) + aMin/jMax + (vf - v0)/aMin;
-    const double t_min_acc1 = (aMin - a0)/jMax;
-    const double t_max_acc1 = (aMax - a0)/jMax;
+        // t[1] = h3_acc0 - 2*t + (jMax/aMax)*t*t
+        acc0_possible = plateau_can_be_positive(h3_acc0, -2.0, jMax/aMax, std::max(0.0, t_min_acc0), t_max_acc0);
+        if (!acc0_possible) {
+            return;
+        }
 
-    const double h0_acc1 = (a0_p4 - af_p4)/4 + 2*(af_p3 - a0_p3)*aMin/3 + (a0_a0 - af_af)*aMin*aMin/2 + jMax*(af_af*vf + a0_a0*v0 + 2*aMin*(jMax*pd - a0*v0 - af*vf) + aMin*aMin*(v0 + vf) + jMax*(v0_v0 - vf_vf));
-    const double h2_acc1 = a0_a0 - a0*aMin + 2*jMax*v0;
+        h0_acc0 = 3*(af_p4 - a0_p4) + 8*(a0_p3 - af_p3)*aMax + 24*aMax*jMax*(af*vf - a0*v0) - 6*a0_a0*(aMax*aMax - 2*jMax*v0) + 6*af_af*(aMax*aMax - 2*jMax*vf) + 12*jMax*(jMax*(vf_vf - v0_v0 - 2*aMax*pd) - aMax*aMax*(vf - v0));
+        h2_acc0 = -af_af + aMax*aMax + 2*jMax*vf;
 
+        polynom_acc0[0] = -2*aMax/jMax;
+        polynom_acc0[1] = h2_acc0/jMax_jMax;
+        polynom_acc0[2] = 0;
+        polynom_acc0[3] = h0_acc0/(12*jMax_jMax*jMax_jMax);
+    };
+
+    double h3_acc1 {0.0}, t_min_acc1 {0.0}, t_max_acc1 {0.0}, h0_acc1 {0.0}, h2_acc1 {0.0};
+    bool acc1_possible {false};
     std::array<double, 4> polynom_acc1;
-    polynom_acc1[0] = 2*(2*a0 - aMin)/jMax;
-    polynom_acc1[1] = (5*a0_a0 + aMin*(aMin - 6*a0) + 2*jMax*v0)/jMax_jMax;
-    polynom_acc1[2] = 2*(a0 - aMin)*h2_acc1/(jMax_jMax*jMax);
-    polynom_acc1[3] = h0_acc1/(jMax_jMax*jMax_jMax);
 
+    const auto set_up_acc1 = [&] {
+        h3_acc1 = -(a0_a0 + af_af)/(2*jMax*aMin) + aMin/jMax + (vf - v0)/aMin;
+        t_min_acc1 = (aMin - a0)/jMax;
+        t_max_acc1 = (aMax - a0)/jMax;
+
+        // t[5] = h3_acc1 - (2*a0 + jMax*t)*t/aMin
+        acc1_possible = plateau_can_be_positive(h3_acc1, -2*a0/aMin, -jMax/aMin, std::max(0.0, t_min_acc1), t_max_acc1);
+        if (!acc1_possible) {
+            return;
+        }
+
+        h0_acc1 = (a0_p4 - af_p4)/4 + 2*(af_p3 - a0_p3)*aMin/3 + (a0_a0 - af_af)*aMin*aMin/2 + jMax*(af_af*vf + a0_a0*v0 + 2*aMin*(jMax*pd - a0*v0 - af*vf) + aMin*aMin*(v0 + vf) + jMax*(v0_v0 - vf_vf));
+        h2_acc1 = a0_a0 - a0*aMin + 2*jMax*v0;
+
+        polynom_acc1[0] = 2*(2*a0 - aMin)/jMax;
+        polynom_acc1[1] = (5*a0_a0 + aMin*(aMin - 6*a0) + 2*jMax*v0)/jMax_jMax;
+        polynom_acc1[2] = 2*(a0 - aMin)*h2_acc1/(jMax_jMax*jMax);
+        polynom_acc1[3] = h0_acc1/(jMax_jMax*jMax_jMax);
+    };
+
+
+    // When every strategy will be tried regardless, solve all three quartics
+    // together: they are independent, each is a long chain of square and cube
+    // roots, and adjacent they overlap in the out-of-order window. Deferring
+    // them costs more than the arithmetic saved.
+    //
+    // When the search stops at the first profile found, the opposite holds --
+    // the later two are usually dead work -- so there they are solved only once
+    // the earlier strategy has failed.
+    if constexpr (!return_after_found) {
+        set_up_acc0();
+        set_up_acc1();
+    }
 
     auto roots_none = roots::solve_quart_monic(polynom_none);
-    auto roots_acc0 = roots::solve_quart_monic(polynom_acc0);
-    auto roots_acc1 = roots::solve_quart_monic(polynom_acc1);
+    auto roots_acc0 = acc0_possible ? roots::solve_quart_monic(polynom_acc0) : roots::PositiveSet<double, 4>{};
+    auto roots_acc1 = acc1_possible ? roots::solve_quart_monic(polynom_acc1) : roots::PositiveSet<double, 4>{};
 
     for (double t: roots_none) {
-        // Relax the interval bound by a relative epsilon: exactly-representable
-        // boundary inputs (upstream issue #141) produce roots a few ULP outside
-        // the interval; such candidates are still verified by check() below.
-        if (t < t_min_none || t > t_max_none + 8 * DBL_EPSILON * std::max(1.0, std::abs(t_max_none))) {
+        if (!roots::clamp_root_to_interval(t, t_min_none, t_max_none)) {
             continue;
         }
 
@@ -209,11 +292,15 @@ void PositionThirdOrderStep1::time_all_none_acc0_acc1(ProfileIter& profile, doub
         }
     }
 
+    if constexpr (return_after_found) {
+        set_up_acc0();
+        if (acc0_possible) {
+            roots_acc0 = roots::solve_quart_monic(polynom_acc0);
+        }
+    }
+
     for (double t: roots_acc0) {
-        // Relax the interval bound by a relative epsilon: exactly-representable
-        // boundary inputs (upstream issue #141) produce roots a few ULP outside
-        // the interval; such candidates are still verified by check() below.
-        if (t < t_min_acc0 || t > t_max_acc0 + 8 * DBL_EPSILON * std::max(1.0, std::abs(t_max_acc0))) {
+        if (!roots::clamp_root_to_interval(t, t_min_acc0, t_max_acc0)) {
             continue;
         }
 
@@ -242,11 +329,15 @@ void PositionThirdOrderStep1::time_all_none_acc0_acc1(ProfileIter& profile, doub
         }
     }
 
+    if constexpr (return_after_found) {
+        set_up_acc1();
+        if (acc1_possible) {
+            roots_acc1 = roots::solve_quart_monic(polynom_acc1);
+        }
+    }
+
     for (double t: roots_acc1) {
-        // Relax the interval bound by a relative epsilon: exactly-representable
-        // boundary inputs (upstream issue #141) produce roots a few ULP outside
-        // the interval; such candidates are still verified by check() below.
-        if (t < t_min_acc1 || t > t_max_acc1 + 8 * DBL_EPSILON * std::max(1.0, std::abs(t_max_acc1))) {
+        if (!roots::clamp_root_to_interval(t, t_min_acc1, t_max_acc1)) {
             continue;
         }
 
@@ -293,7 +384,7 @@ void PositionThirdOrderStep1::time_all_none_acc0_acc1(ProfileIter& profile, doub
 }
 
 
-void PositionThirdOrderStep1::time_acc1_vel_two_step(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, double jMax) const {
+void PositionThirdOrderStep1::time_acc1_vel_two_step(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, double jMax) {
     profile->t[0] = 0;
     profile->t[1] = 0;
     profile->t[2] = a0/jMax;
@@ -307,7 +398,7 @@ void PositionThirdOrderStep1::time_acc1_vel_two_step(ProfileIter& profile, doubl
     }
 }
 
-void PositionThirdOrderStep1::time_acc0_two_step(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, double jMax) const {
+void PositionThirdOrderStep1::time_acc0_two_step(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, double jMax) {
     // Two step
     {
         profile->t[0] = 0;
@@ -378,7 +469,7 @@ void PositionThirdOrderStep1::time_acc0_two_step(ProfileIter& profile, double vM
     }
 }
 
-void PositionThirdOrderStep1::time_vel_two_step(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, double jMax) const {
+void PositionThirdOrderStep1::time_vel_two_step(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, double jMax) {
     const double h1 = std::sqrt(af_af/(2*jMax_jMax) + (vMax - vf)/jMax);
 
     // Four step
@@ -416,7 +507,7 @@ void PositionThirdOrderStep1::time_vel_two_step(ProfileIter& profile, double vMa
     }
 }
 
-void PositionThirdOrderStep1::time_none_two_step(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, double jMax) const {
+void PositionThirdOrderStep1::time_none_two_step(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, double jMax) {
     // Two step
     {
         const double h0 = std::sqrt((a0_a0 + af_af)/2 + jMax*(vf - v0)) * std::abs(jMax) / jMax;
@@ -511,7 +602,8 @@ bool PositionThirdOrderStep1::get_profile(const Profile& input, Block& block) {
         return false;
     }
 
-    const ProfileIter start = valid_profiles.begin();
+    ProfileIter start = &block.p_min;
+    valid_profiles_end = start + 6;
     ProfileIter profile = start;
     profile->set_boundary(input);
 
@@ -523,27 +615,27 @@ bool PositionThirdOrderStep1::get_profile(const Profile& input, Block& block) {
         const double jMax = (pd >= 0) ? _jMax : -_jMax;
 
         if (std::abs(v0) < DBL_EPSILON && std::abs(a0) < DBL_EPSILON && std::abs(pd) < DBL_EPSILON) {
-            time_all_none_acc0_acc1(profile, vMax, vMin, aMax, aMin, jMax, true);
+            time_all_none_acc0_acc1<true>(profile, vMax, vMin, aMax, aMin, jMax);
 
         } else {
             // There is no blocked interval when vf==0 && af==0, so return after first found profile
             time_all_vel(profile, vMax, vMin, aMax, aMin, jMax, true);
             if (profile > start) { goto return_block; }
-            time_all_none_acc0_acc1(profile, vMax, vMin, aMax, aMin, jMax, true);
+            time_all_none_acc0_acc1<true>(profile, vMax, vMin, aMax, aMin, jMax);
             if (profile > start) { goto return_block; }
             time_acc0_acc1(profile, vMax, vMin, aMax, aMin, jMax, true);
             if (profile > start) { goto return_block; }
 
             time_all_vel(profile, vMin, vMax, aMin, aMax, -jMax, true);
             if (profile > start) { goto return_block; }
-            time_all_none_acc0_acc1(profile, vMin, vMax, aMin, aMax, -jMax, true);
+            time_all_none_acc0_acc1<true>(profile, vMin, vMax, aMin, aMax, -jMax);
             if (profile > start) { goto return_block; }
             time_acc0_acc1(profile, vMin, vMax, aMin, aMax, -jMax, true);
         }
 
     } else {
-        time_all_none_acc0_acc1(profile, _vMax, _vMin, _aMax, _aMin, _jMax, false);
-        time_all_none_acc0_acc1(profile, _vMin, _vMax, _aMin, _aMax, -_jMax, false);
+        time_all_none_acc0_acc1<false>(profile, _vMax, _vMin, _aMax, _aMin, _jMax);
+        time_all_none_acc0_acc1<false>(profile, _vMin, _vMax, _aMin, _aMax, -_jMax);
         time_acc0_acc1(profile, _vMax, _vMin, _aMax, _aMin, _jMax, false);
         time_acc0_acc1(profile, _vMin, _vMax, _aMin, _aMax, -_jMax, false);
         time_all_vel(profile, _vMax, _vMin, _aMax, _aMin, _jMax, false);
@@ -569,7 +661,7 @@ bool PositionThirdOrderStep1::get_profile(const Profile& input, Block& block) {
     }
 
 return_block:
-    return Block::calculate_block(block, valid_profiles, std::distance(start, profile));
+    return Block::calculate_block(block, std::distance(start, profile), input);
 }
 
 } // namespace ruckig

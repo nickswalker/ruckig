@@ -8,7 +8,7 @@ PositionSecondOrderStep1::PositionSecondOrderStep1(double p0, double v0, double 
     pd = pf - p0;
 }
 
-void PositionSecondOrderStep1::time_acc0(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, bool) const {
+void PositionSecondOrderStep1::time_acc0(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, bool) {
     profile->t[0] = (-v0 + vMax)/aMax;
     profile->t[1] = (aMin*v0*v0 - aMax*vf*vf)/(2*aMax*aMin*vMax) + vMax*(aMax - aMin)/(2*aMax*aMin) + pd/vMax;
     profile->t[2] = (vf - vMax)/aMin;
@@ -22,7 +22,7 @@ void PositionSecondOrderStep1::time_acc0(ProfileIter& profile, double vMax, doub
     }
 }
 
-void PositionSecondOrderStep1::time_none(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, bool return_after_found) const {
+void PositionSecondOrderStep1::time_none(ProfileIter& profile, double vMax, double vMin, double aMax, double aMin, bool return_after_found) {
     double h1 = (aMax*vf*vf - aMin*v0*v0 - 2*aMax*aMin*pd)/(aMax - aMin);
     if (h1 >= 0.0) {
         h1 = std::sqrt(h1);
@@ -107,7 +107,8 @@ bool PositionSecondOrderStep1::get_profile(const Profile& input, Block& block) {
         return false;
     }
 
-    const ProfileIter start = valid_profiles.begin();
+    ProfileIter start = &block.p_min;
+    valid_profiles_end = start + 4;
     ProfileIter profile = start;
     profile->set_boundary(input);
 
@@ -135,7 +136,7 @@ bool PositionSecondOrderStep1::get_profile(const Profile& input, Block& block) {
     }
 
 return_block:
-    return Block::calculate_block(block, valid_profiles, std::distance(start, profile));
+    return Block::calculate_block(block, std::distance(start, profile), input);
 }
 
 } // namespace ruckig

@@ -107,6 +107,8 @@ public:
         if (!input.intermediate_positions.empty()) {
             double_vector_to_json<Vector<double>>(params["intermediate_positions"], input.intermediate_positions);
         }
+        // Per-section array sizes are validated in InputParameter::validate
+        // (sections = intermediate_positions.size() + 1).
         if (input.per_section_max_velocity) {
             double_vector_to_json<Vector<double>>(params["per_section_max_velocity"], input.per_section_max_velocity.value());
         }
@@ -141,6 +143,16 @@ public:
 
         const auto result = client.post(params, throw_error);
 
+        // A failed request (connection error, non-200 answer) yields an
+        // empty object in non-throwing mode; indexing into it would throw
+        // an uncaught nlohmann type_error and kill the process.
+        if (!result.is_object() || result.empty() || !result.contains("profiles") || !result.contains("duration") || !result.contains("cumulative_times") || !result.contains("result")) {
+            if constexpr (throw_error) {
+                throw RuckigError("invalid or empty response from cloud API");
+            }
+            return Result::Error;
+        }
+
         was_interrupted = false;
         traj.degrees_of_freedom = input.degrees_of_freedom;
         traj.resize(result["profiles"].size() - 1);
@@ -148,6 +160,22 @@ public:
         traj.continue_calculation_counter = 0;
         traj.duration = result["duration"].template get<double>();
         traj.cumulative_times = result["cumulative_times"].template get<std::vector<double>>();
+
+        // The community service currently does not enforce per-section
+        // minimum durations; never report success for a plan that violates
+        // a stated constraint.
+        if (input.per_section_minimum_duration) {
+            const auto& min_durations = input.per_section_minimum_duration.value();
+            for (size_t i = 0; i < min_durations.size() && i < traj.cumulative_times.size(); ++i) {
+                const double tol = 1e-9 * std::max(1.0, std::abs(min_durations[i]));
+                if (min_durations[i] > traj.cumulative_times[i] + tol) {
+                    if constexpr (throw_error) {
+                        throw RuckigError("per-section minimum duration of section " + std::to_string(i) + " cannot be met by the calculated trajectory.");
+                    }
+                    return Result::ErrorInvalidInput;
+                }
+            }
+        }
 
         if (!result["message"].empty()) {
             std::cout << "[ruckig] " << result["message"].template get<std::string>() << std::endl;
