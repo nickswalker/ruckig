@@ -221,7 +221,7 @@ bool did_section_change; // Was a new section reached in the last cycle?
 
 bool new_calculation; // Whether a new calculation was performed in the last cycle
 bool was_calculation_interrupted; // Was the trajectory calculation interrupted? (only in Pro Version)
-double calculation_duration; // Duration of the calculation in the last cycle [µs]
+double calculation_duration; // Duration of the trajectory calculation in the last cycle, zero if that cycle calculated none [µs]
 ```
 Moreover, the **trajectory** class has a range of useful parameters and methods.
 

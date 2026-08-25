@@ -391,8 +391,6 @@ public:
 
     //! Get the next output state (with step delta_time) along the calculated trajectory for the given input
     Result update(const InputParameter<DOFs, CustomVector>& input, OutputParameter<DOFs, CustomVector>& output) {
-        const auto start = std::chrono::steady_clock::now();
-
         if (delta_time <= 0.0) {
             // Stepping requires a control cycle; the offline default of -1
             // would integrate backwards and emit diverging states.
@@ -412,7 +410,17 @@ public:
 
         Result result {Result::Working};
         if (!current_input_initialized || input != current_input) {
+            // Only the calculation itself is timed. A cycle that finds the input
+            // unchanged performs no calculation, it just samples the trajectory
+            // it already has, and in a control loop that is every cycle of a
+            // motion but the first: reading the clock twice there used to cost
+            // more than the rest of the call put together. `new_calculation`
+            // says whether the figure below refers to anything.
+            const auto start = std::chrono::steady_clock::now();
             result = calculate(input, output.trajectory, output.was_calculation_interrupted);
+            const auto stop = std::chrono::steady_clock::now();
+            output.calculation_duration = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start).count() / 1000.0;
+
             if (result != Result::Working && result != Result::ErrorPositionalLimits) {
                 return result;
             }
@@ -421,15 +429,14 @@ public:
             current_input_initialized = true;
             output.time = 0.0;
             output.new_calculation = true;
+        } else {
+            output.calculation_duration = 0.0;
         }
 
         const size_t old_section = output.new_section;
         output.time += delta_time;
         output.trajectory.at_time(output.time, output.new_position, output.new_velocity, output.new_acceleration, output.new_jerk, output.new_section);
         output.did_section_change = (output.new_section > old_section);  // Report only forward section changes
-
-        const auto stop = std::chrono::steady_clock::now();
-        output.calculation_duration = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start).count() / 1000.0;
 
         output.pass_to_input(current_input);
 

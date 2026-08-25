@@ -46,7 +46,9 @@ public:
     //! Was the trajectory calculation interrupted? (only in Ruckig Pro)
     bool was_calculation_interrupted {false};
 
-    //! Computational duration of the last update call
+    //! Computational duration of the trajectory calculation in the last update
+    //! call, or zero if that call did not calculate one. `new_calculation` says
+    //! which of the two it was.
     double calculation_duration; // [µs]
 
     template<size_t D = DOFs, typename std::enable_if<(D >= 1), int>::type = 0>
