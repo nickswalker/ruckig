@@ -37,7 +37,7 @@ verification = the listed repro exits cleanly plus the repo suite
 | 20 | RESOLVED | cap honored at correct array size; sizing contract enforced locally; boundary-sampling artifact fixed |
 | 21 | PATCHED | per-section sizes validated locally as ErrorInvalidInput |
 | 22 | OPEN (documented) | fresh-solve quality gap needs Step2 algebra upgrade; not safely patchable locally |
-| 23 | PATCHED (DETECTION) | plans violating tight budgets under extreme ratios are rejected, not emitted |
+| 23 | WITHDRAWN | excursion is forced by the DoF's own descent bound, not by synchronization; see the correction below |
 | #141/#228 boundary | PATCHED | Step1 interval comparisons epsilon-relaxed + one deterministic micro-nudge retry |
 
 Repro signals after patching: every `repro_*` exits 0 except
@@ -525,6 +525,43 @@ expanded fork differentials, and potentially sanitizer-guided exploration.
 | PS6: per_section_max_velocity × velocity interface | Accepted, Working ✓ |
 | X8: waypoint→no-wp→waypoint same trajectory | Test setup error (instance lacks waypoint capacity); not a library defect |
 | X9: Waypoint + disabled DoF + Phase sync | Clean (disabled dof held constant, enabled dof correct) |
+
+## C3-Bug 23 (WITHDRAWN 2026-08-25) — the 30× excursion is forced, not emitted
+
+The original entry is kept below for the record; its diagnosis is wrong.
+
+Reducing `|a|` to zero at the jerk limit costs at least `a^2 / (2 jMax)` of
+velocity. For the witness's dof1, `a0 = -2.4930818474290728` with
+`jMax = 0.02` gives
+
+    v0 - a0^2 / (2 jMax) = 3.6696229531615172 - 155.386 = -151.716804
+
+against `vmax = 5`. The reported excursion is 151.7164. The velocity has to
+go there before the acceleration can reach zero, whatever plan is chosen, so
+it is not something synchronization did.
+
+Decisive check: solve that DoF **entirely on its own** -- one DoF, no second
+jerk limit, no sync -- and the same excursion appears.
+
+    1-DoF solve alone: r=0  duration=5410.7012  worst |v| = 151.7164  (vmax=5)
+
+The detector this bug motivated keyed on the per-DoF *ratio*, a multi-DoF
+property, while the thing it caught is single-DoF physics. It therefore
+refused in company exactly what the library emits without complaint alone,
+and fired on `benchmark-target`, whose 7-DoF inputs routinely combine a tight
+jMax with an in-box a0 -- the benchmark aborted on this tree.
+
+The check now skips a DoF whose excursion its own boundary states make
+inevitable, the same predicate the position sweep's classifier in
+`test/validation_oracle.cpp` uses. It still rejects the case it was meant
+for: an in-box DoF driven past its own limits by a duration it did not
+choose. Pinned by `inevitable-excursion-is-not-a-synchronization-defect` in
+`test/test_numerical.cpp`, which requires the alone and in-company answers to
+agree.
+
+This does not disturb the wave-43 table below, which reports violation
+*rates* under extreme ratios; those counts were never classified against the
+descent bound, so how many are genuine remains open.
 
 ## C3-Bug 23 (CONFIRMED) — Extreme jerk-ratio Time-sync returns plans violating velocity limits by 30×
 With per-DoF jerk limits {20.0, 0.02} under Time sync, the solver returns

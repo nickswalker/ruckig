@@ -30,6 +30,45 @@ private:
     constexpr static double eps {std::numeric_limits<double>::epsilon()};
     constexpr static bool return_error_at_maximal_duration {true};
 
+    //! Must this DoF leave its own box, whatever plan is chosen?
+    //!
+    //! Either a boundary state is already outside the box -- the plan does not
+    //! get to pick its endpoints -- or the acceleration there cannot reach zero
+    //! before the velocity has left it. Reducing `|a|` to zero at the jerk
+    //! limit costs at least `a^2 / (2 jMax)` of velocity, so a state well
+    //! inside the box is still past saving when the jerk limit is tight
+    //! relative to the acceleration it starts with.
+    //!
+    //! Same predicate as the position sweep's classifier in
+    //! test/validation_oracle.cpp.
+    template<class Inp>
+    static inline bool excursion_is_inevitable(const Inp& inp, size_t dof) {
+        const double j_max = inp.max_jerk[dof];
+        const double v_max = inp.max_velocity[dof];
+        const double v_min = inp.min_velocity ? inp.min_velocity.value()[dof] : -v_max;
+        const double a_max = inp.max_acceleration[dof];
+        const double a_min = inp.min_acceleration ? inp.min_acceleration.value()[dof] : -a_max;
+
+        const auto past_saving = [&](double v, double a) {
+            if (!(j_max > 0.0)) {
+                return false;
+            }
+            if (a > 0.0 && v + a * a / (2 * j_max) > v_max) {
+                return true;
+            }
+            return a < 0.0 && v - a * a / (2 * j_max) < v_min;
+        };
+
+        const auto outside = [&](double v, double a) {
+            return v > v_max || v < v_min || a > a_max || a < a_min;
+        };
+
+        return outside(inp.current_velocity[dof], inp.current_acceleration[dof])
+            || outside(inp.target_velocity[dof], inp.target_acceleration[dof])
+            || past_saving(inp.current_velocity[dof], inp.current_acceleration[dof])
+            || past_saving(inp.target_velocity[dof], inp.target_acceleration[dof]);
+    }
+
     //! Is a synchronization time the duration of a profile Step 1 already built?
     //!
     //! The tolerance has to be relative. `2*eps` alone is half a ULP of 1.0, so
@@ -626,6 +665,16 @@ public:
                 bool violates {false};
                 for (size_t dof = 0; dof < degrees_of_freedom && !violates; ++dof) {
                     if (!inp_enabled[dof]) {
+                        continue;
+                    }
+                    // An excursion the DoF's own boundary states force is not
+                    // something synchronization did, and refusing it reports the
+                    // library for obeying physics. Solve such a DoF entirely on
+                    // its own, with no second DoF and no jerk ratio, and the
+                    // same excursion appears -- so this test, which only looks
+                    // when the ratios are extreme, would otherwise refuse in
+                    // company what it emits without complaint alone.
+                    if (excursion_is_inevitable(inp, dof)) {
                         continue;
                     }
                     const Profile& p = traj.profiles[0][dof];

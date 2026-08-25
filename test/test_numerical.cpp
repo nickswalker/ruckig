@@ -10,6 +10,7 @@
 #include <doctest/doctest.h>
 
 #include <array>
+#include <type_traits>
 #include <cmath>
 #include <limits>
 #include <random>
@@ -471,4 +472,74 @@ TEST_CASE("even-candidate-count-from-flat-extremum") {
                     -7.7044060651364026, 2.6273672006001121, 1.2075745748292075, 5.0, 10.0, 20.0});
     check_solvable({-3.9804495641540121, -0.39647548784743558, 5.5667971766310842,
                     -3.7697735533814631, 1.2746156499165844, 1.5359234480470736, 5.0, 10.0, 20.0});
+}
+
+//! Degrees of freedom of a `Trajectory<N>`, for generic sampling below.
+template<class T> struct trajectory_dofs;
+template<size_t N> struct trajectory_dofs<Trajectory<N>> { static constexpr size_t value {N}; };
+template<class T> constexpr size_t DOFs_of = trajectory_dofs<typename std::decay<T>::type>::value;
+
+TEST_CASE("inevitable-excursion-is-not-a-synchronization-defect") {
+    // Reducing |a| to zero at the jerk limit costs at least a^2 / (2 jMax) of
+    // velocity, so a DoF starting well inside its box is still forced out of it
+    // when the jerk limit is tight relative to the acceleration it carries.
+    // With a0 = -2.4931 and jMax = 0.02 the velocity has to reach -151.72
+    // against a limit of 5, and no plan can avoid it.
+    //
+    // The point of the test is that the two answers agree: the DoF must behave
+    // the same whether it is solved alone or alongside another DoF whose jerk
+    // limit is a thousand times larger. A check that refuses the excursion in
+    // company while emitting it alone is reporting the ratio, not the plan.
+    constexpr double v0 {3.6696229531615172};
+    constexpr double a0 {-2.4930818474290728};
+    constexpr double j_tight {0.02};
+    const double descent_bound = v0 - a0 * a0 / (2 * j_tight);
+    REQUIRE( descent_bound < -5.0 );
+
+    const auto worst_speed_of_last_dof = [](const auto& trajectory) {
+        double worst = 0.0;
+        for (int k = 0; k <= 2000; ++k) {
+            std::array<double, DOFs_of<decltype(trajectory)>> p {}, v {}, a {}, j {};
+            size_t section;
+            trajectory.at_time(trajectory.get_duration() * k / 2000.0, p, v, a, j, section);
+            worst = std::max(worst, std::abs(v.back()));
+        }
+        return worst;
+    };
+
+    // Alone.
+    InputParameter<1> alone;
+    alone.current_position = {3.5164520945989848};
+    alone.current_velocity = {v0};
+    alone.current_acceleration = {a0};
+    alone.target_position = {-1.1026546478071202};
+    alone.target_velocity = {-1.2656942647217548};
+    alone.target_acceleration = {-0.014024257820896668};
+    alone.max_velocity = {5.0};
+    alone.max_acceleration = {10.0};
+    alone.max_jerk = {j_tight};
+
+    Ruckig<1> otg_alone {0.01};
+    Trajectory<1> traj_alone;
+    REQUIRE( otg_alone.calculate(alone, traj_alone) == Result::Working );
+    const double worst_alone = worst_speed_of_last_dof(traj_alone);
+    CHECK( worst_alone == doctest::Approx(std::abs(descent_bound)).epsilon(1e-4) );
+
+    // In company, under a jerk ratio of 1000:1.
+    InputParameter<2> together;
+    together.current_position = {1.7817979125290861, 3.5164520945989848};
+    together.current_velocity = {-2.0836264882537376, v0};
+    together.current_acceleration = {-4.3491900843734106, a0};
+    together.target_position = {-3.2258220589241486, -1.1026546478071202};
+    together.target_velocity = {-1.6770904262005493, -1.2656942647217548};
+    together.target_acceleration = {2.6661542419149882, -0.014024257820896668};
+    together.max_velocity = {5.0, 5.0};
+    together.max_acceleration = {10.0, 10.0};
+    together.max_jerk = {20.0, j_tight};
+    together.synchronization = Synchronization::Time;
+
+    Ruckig<2> otg_together {0.01};
+    Trajectory<2> traj_together;
+    REQUIRE( otg_together.calculate(together, traj_together) == Result::Working );
+    CHECK( worst_speed_of_last_dof(traj_together) == doctest::Approx(worst_alone).epsilon(1e-4) );
 }
