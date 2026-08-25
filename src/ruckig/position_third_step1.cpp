@@ -30,7 +30,20 @@ namespace {
 //! true length is positive but below the round-off of its own evaluation -- a
 //! plateau of zero length in every meaningful sense -- is not what the decision
 //! turns on.
-inline bool plateau_can_be_positive(double, double, double, double, double) { return true; }
+inline bool plateau_can_be_positive(double c0, double c1, double c2, double t_min, double t_max) {
+    constexpr double rel_tolerance {1024 * std::numeric_limits<double>::epsilon()};
+    const double lo = std::min(t_min, t_max);
+    const double hi = std::max(t_min, t_max);
+    const double widening = std::max(1e-6 * (hi - lo), 1e-12 * std::max(std::abs(lo), std::abs(hi)));
+    const auto is_negative_at = [c0, c1, c2](double t) {
+        const double linear = c1 * t;
+        const double square = c2 * t * t;
+        const double value = c0 + linear + square;
+        const double tolerance = rel_tolerance * (std::abs(c0) + std::abs(linear) + std::abs(square));
+        return value < -tolerance;
+    };
+    return !(is_negative_at(lo - widening) && is_negative_at(hi + widening));
+}
 
 } // namespace
 
