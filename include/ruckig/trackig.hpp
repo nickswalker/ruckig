@@ -5,6 +5,7 @@
 #include <cmath>
 #include <optional>
 
+#include <vector>
 #include <ruckig/brake.hpp>
 #include <ruckig/calculator_target.hpp>
 #include <ruckig/error.hpp>
@@ -384,6 +385,7 @@ public:
         fallback_trajectory(Trajectory<0, CustomVector>(dofs)),
         filtered_target(TargetState<0, CustomVector>(dofs)),
         predicted_target(TargetState<0, CustomVector>(dofs)),
+        calculator(TargetCalculator<DOFs, CustomVector>(dofs)),
         delta_time(delta_time)
     { }
 
@@ -571,6 +573,50 @@ public:
 
         return Result::Working;
     }
+
+    //! Offline variant: follow a fully known target signal sampled at
+    //! delta_time and return the delivered kinematic state of every cycle.
+    //! Resets the tracking state first. With throw_error = false, a failing
+    //! cycle stops the batch; the returned vector then holds only the states
+    //! computed so far (check its size against target_states.size()).
+    std::vector<OutputParameter<DOFs, CustomVector>> calculate_trajectory(const std::vector<TargetState<DOFs, CustomVector>>& target_states, const InputParameter<DOFs, CustomVector>& input) {
+        reset();
+        std::vector<OutputParameter<DOFs, CustomVector>> output_states;
+        output_states.reserve(target_states.size());
+
+        // The batch simulates the closed loop internally: each cycle's
+        // delivered state becomes the next cycle's current state, exactly
+        // like an online caller chaining pass_to_input.
+        InputParameter<DOFs, CustomVector> sim_input = input;
+        auto output = make_output();
+        for (const auto& target_state : target_states) {
+            const Result res = update(target_state, sim_input, output);
+            if (res != Result::Working && res != Result::Finished) {
+                if constexpr (throw_error) {
+                    throw RuckigError("tracking calculation failed with result " + std::to_string(static_cast<int>(res)) + " after " + std::to_string(output_states.size()) + " of " + std::to_string(target_states.size()) + " cycles.");
+                }
+                break;
+            }
+            output_states.push_back(output);
+            output.pass_to_input(sim_input);
+        }
+        return output_states;
+    }
+
+private:
+    template<size_t D = DOFs, typename std::enable_if<(D >= 1), int>::type = 0>
+    OutputParameter<DOFs, CustomVector> make_output() {
+        return OutputParameter<DOFs, CustomVector>();
+    }
+
+    template<size_t D = DOFs, typename std::enable_if<(D == 0), int>::type = 0>
+    OutputParameter<DOFs, CustomVector> make_output() {
+        return OutputParameter<DOFs, CustomVector>(degrees_of_freedom);
+    }
+
 };
+
+template<size_t DOFs, template<class, size_t> class CustomVector = StandardVector>
+using TrackigThrow = Trackig<DOFs, CustomVector, true>;
 
 } // namespace ruckig

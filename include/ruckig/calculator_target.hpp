@@ -1223,10 +1223,19 @@ public:
         return result;
     }
     //! Continue the trajectory calculation
+    //!
+    //! The state-to-state solve is atomic: it either completes in one pass
+    //! (microseconds, no interruption points) or fails outright, so there is
+    //! never a partial state to resume. "Continuing" is therefore exactly
+    //! recompleting the calculation deterministically for this input; kept
+    //! for interface parity with the waypoint backend.
     template<bool throw_error>
-    Result continue_calculation(const InputParameter<DOFs, CustomVector>&, Trajectory<DOFs, CustomVector>&, double, bool&) {
-        return Result::Error;
+    Result continue_calculation(const InputParameter<DOFs, CustomVector>& inp, Trajectory<DOFs, CustomVector>& traj, double delta_time, bool& was_interrupted) {
+        bool unused {false};
+        return calculate<throw_error>(inp, traj, delta_time, unused);
     }
+
 };
 
 } // namespace ruckig
+

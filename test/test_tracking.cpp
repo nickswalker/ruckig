@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <random>
 
+#include <ruckig/ruckig.hpp>
 #include <ruckig/trackig.hpp>
 
 
@@ -348,6 +349,63 @@ TEST_CASE("[tracking] look-ahead does not degrade tracking") {
     const double off = run(0);
     const double on = run(25);
     CHECK(on <= off + 0.01);
+}
+
+
+TEST_CASE("[tracking] offline batch calculation") {
+    // Non-throwing: the whole signal is delivered
+    Trackig<1> otg {0.001};
+    InputParameter<1> input;
+    input.max_velocity[0] = 3.0;
+    input.max_acceleration[0] = 15.0;
+    input.max_jerk[0] = 150.0;
+
+    std::vector<TargetState<1>> targets;
+    for (int i = 0; i < 4000; ++i) {
+        const double t = i * 0.001;
+        TargetState<1> target;
+        target.position[0] = std::sin(2.0 * t);
+        target.velocity[0] = 2.0 * std::cos(2.0 * t);
+        target.acceleration[0] = -4.0 * std::sin(2.0 * t);
+        targets.push_back(target);
+    }
+
+    const auto outputs = otg.calculate_trajectory(targets, input);
+    REQUIRE(outputs.size() == targets.size());
+
+    double max_err {0.0};
+    for (size_t k = 2000; k < outputs.size(); ++k) {
+        max_err = std::max(max_err, std::abs(outputs[k].new_position[0] - targets[k].position[0]));
+    }
+    CHECK(max_err < 0.05);
+
+    // A non-finite sample stops the batch deterministically: the non-throwing
+    // variant reports the partial result, the throwing variant raises.
+    targets[137].position[0] = std::numeric_limits<double>::quiet_NaN();
+    const auto partial = otg.calculate_trajectory(targets, input);
+    CHECK(partial.size() == 137);
+
+    Trackig<1, StandardVector, true> throwing {0.001};
+    CHECK_THROWS(throwing.calculate_trajectory(targets, input));
+}
+
+TEST_CASE("[target] continue_calculation completes the solve") {
+    Ruckig<1> otg;
+    InputParameter<1> input;
+    input.current_position[0] = 0.0;
+    input.target_position[0] = 0.5;
+    input.max_velocity[0] = 2.0;
+    input.max_acceleration[0] = 5.0;
+    input.max_jerk[0] = 10.0;
+
+    Trajectory<1> direct;
+    REQUIRE(otg.calculate(input, direct) == Result::Working);
+
+    Trajectory<1> continued;
+    bool was_interrupted {true};  // pretend an interruption happened
+    const Result res = otg.calculator.target_calculator.continue_calculation<false>(input, continued, 0.01, was_interrupted);
+    CHECK(res == Result::Working);
+    CHECK(continued.get_duration() == doctest::Approx(direct.get_duration()));
 }
 
 int main(int argc, char** argv) {
