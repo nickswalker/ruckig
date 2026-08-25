@@ -7,7 +7,7 @@
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
-#include <nanobind/stl/vector.h>
+#include <nanobind/stl/bind_vector.h>
 #include <nanobind/operators.h>
 
 
@@ -52,12 +52,20 @@ limited by velocity, acceleration, and jerk constraints.";
 
     nb::exception<RuckigError>(m, "RuckigError");
 
+    nb::bind_vector<std::vector<double>>(m, "VectorDouble");
+    nb::bind_vector<std::vector<std::vector<double>>, nb::rv_policy::reference_internal_v>(m, "VectorVectorDouble");
+    nb::bind_vector<std::vector<bool>>(m, "VectorBool");
+    nb::bind_vector<std::vector<ControlInterface>>(m, "VectorControlInterface");
+    nb::bind_vector<std::vector<Synchronization>>(m, "VectorSynchronization");
+
     nb::class_<Bound>(m, "Bound")
         .def_ro("min", &Bound::min)
         .def_ro("max", &Bound::max)
         .def_ro("t_min", &Bound::t_min)
         .def_ro("t_max", &Bound::t_max)
         .def("__repr__", [](const Bound& ext) {  return "[" + std::to_string(ext.min) + ", " + std::to_string(ext.max) + "]"; });
+
+    nb::bind_vector<std::vector<Bound>>(m, "VectorBound");
 
     nb::class_<Trajectory<DynamicDOFs>>(m, "Trajectory")
         .def(nb::init<size_t>(), "dofs"_a)
@@ -187,4 +195,7 @@ limited by velocity, acceleration, and jerk constraints.";
         .def_ro("direction", &Profile::direction)
         .def_ro("control_signs", &Profile::control_signs)
         .def("__repr__", &Profile::to_string);
+
+    nb::bind_vector<std::vector<Profile>>(m, "VectorProfile");
+    nb::bind_vector<std::vector<std::vector<Profile>>, nb::rv_policy::reference_internal_v>(m, "VectorVectorProfile");
 }
