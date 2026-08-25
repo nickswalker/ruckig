@@ -1716,12 +1716,21 @@ class LocalWaypointsCalculator {
         TrackingResult best = latest;
         std::vector<double> best_u_ref = u_ref;
         if (degrees_of_freedom > 1) {
-            for (int iter = 1; iter < n_tracking_iterations; ++iter) {
+            // Each iteration is a full re-track (thousands of micro-solves),
+            // so stop as soon as refinement stalls: if the average path
+            // deviation has not improved for several consecutive iterations,
+            // further sweeps only burn time on chaotic jitter.
+            constexpr int max_stalled_iterations {5};
+            int stalled = 0;
+            for (int iter = 1; iter < n_tracking_iterations && stalled < max_stalled_iterations; ++iter) {
                 update_u_ref(u_ref, latest);
                 latest = track(input, u_ref, fast_trajs);
-                if (latest.avg_path_deviation < best.avg_path_deviation) {
+                if (latest.avg_path_deviation < best.avg_path_deviation * (1.0 - 1e-6)) {
                     best = latest;
                     best_u_ref = u_ref;
+                    stalled = 0;
+                } else {
+                    ++stalled;
                 }
             }
             u_ref = best_u_ref;
