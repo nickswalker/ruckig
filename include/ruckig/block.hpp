@@ -77,6 +77,79 @@ class Block {
         }
     }
 
+    //! Drop candidates until the count is odd again, closest pair first.
+    //!
+    //! The feasible durations of a one-DoF problem are `[t_min, inf)` minus at
+    //! most two open gaps, so the boundaries Step 1 reports are odd in number:
+    //! the minimum, plus two per gap. An even count is therefore not a property
+    //! of the problem but a sign that two candidates describe the same
+    //! boundary, and the block structure below -- which reads the count -- has
+    //! nothing sensible to do with it.
+    //!
+    //! A fixed ULP tolerance cannot reliably identify that pair. The two
+    //! parameterizations that meet at a family boundary agree there, but Step 1
+    //! locates the boundary through a root that is double at exactly that
+    //! point, so it is found only to about the square root of machine
+    //! precision. Duration is stationary in that parameter at the extremum, so
+    //! the two durations then differ by the *square* of that error: a
+    //! parameterization offset of 3e-7 -- itself far too large to read as zero
+    //! -- produces a duration gap of 2e-13, which is thousands of ULP. Guessing
+    //! a threshold is wrong in both directions: too small leaves the count even
+    //! and refuses a problem whose answer is already in hand, too large merges
+    //! the ends of a real gap and hides it.
+    //!
+    //! The invariant identifies the pair instead, with no threshold at all: it
+    //! is the closest one, and it is closest by orders of magnitude, because
+    //! every other neighbouring pair is separated by real structure. The faster
+    //! of the two is kept, so `t_min` is never raised.
+    //!
+    //! This never produces a wrong trajectory. The block structure only steers
+    //! which durations synchronization asks Step 2 for; every profile Step 2
+    //! returns is still checked against the limits and the target. A misjudged
+    //! boundary costs a solve, not correctness.
+    inline static void merge_closest_until_odd(Profile* valid_profiles, size_t& valid_profile_counter) {
+        // A count of two is read as an interval below rather than through the
+        // parity rule, so leave it alone.
+        while (valid_profile_counter > 2 && valid_profile_counter % 2 == 0) {
+            size_t drop = 1;
+            double closest = std::numeric_limits<double>::infinity();
+            for (size_t i = 0; i + 1 < valid_profile_counter; ++i) {
+                for (size_t j = i + 1; j < valid_profile_counter; ++j) {
+                    const double d_i = valid_profiles[i].t_sum.back();
+                    const double d_j = valid_profiles[j].t_sum.back();
+                    const double gap = std::abs(d_j - d_i) / std::max(1.0, std::max(std::abs(d_i), std::abs(d_j)));
+                    if (gap < closest) {
+                        closest = gap;
+                        drop = (d_i < d_j) ? j : i;
+                    }
+                }
+            }
+            remove_profile(valid_profiles, valid_profile_counter, drop);
+        }
+    }
+
+    //! The same, for the array-held candidates of the velocity interface's
+    //! extended-family search.
+    template<size_t N>
+    inline static void merge_closest_until_odd(std::array<Profile, N>& valid_profiles, size_t& valid_profile_counter) {
+        while (valid_profile_counter > 2 && valid_profile_counter % 2 == 0) {
+            size_t drop = 1;
+            double closest = std::numeric_limits<double>::infinity();
+            for (size_t i = 0; i + 1 < valid_profile_counter; ++i) {
+                for (size_t j = i + 1; j < valid_profile_counter; ++j) {
+                    const double d_i = valid_profiles[i].t_sum.back();
+                    const double d_j = valid_profiles[j].t_sum.back();
+                    const double gap = std::abs(d_j - d_i) / std::max(1.0, std::max(std::abs(d_i), std::abs(d_j)));
+                    if (gap < closest) {
+                        closest = gap;
+                        drop = (d_i < d_j) ? j : i;
+                    }
+                }
+            }
+            remove_profile<N>(valid_profiles, valid_profile_counter, drop);
+        }
+    }
+
     template<size_t N>
     inline static void remove_duplicate_profiles(std::array<Profile, N>& valid_profiles, size_t& valid_profile_counter) {
         constexpr double rel_tolerance {256 * std::numeric_limits<double>::epsilon()};
@@ -183,6 +256,7 @@ public:
         const double extra_duration = boundary.brake.duration + boundary.accel.duration;
 
         remove_duplicate_profiles(valid_profiles, valid_profile_counter);
+        merge_closest_until_odd(valid_profiles, valid_profile_counter);
 
         // Restore what the searches left out, on the profiles that survive.
         const auto restore_brake = [&](Profile& profile) {
@@ -280,6 +354,7 @@ public:
     template<size_t N, bool numerical_robust = true>
     static bool calculate_block(Block& block, std::array<Profile, N>& valid_profiles, size_t valid_profile_counter) {
         remove_duplicate_profiles<N>(valid_profiles, valid_profile_counter);
+        merge_closest_until_odd<N>(valid_profiles, valid_profile_counter);
 
         if (valid_profile_counter == 1) {
             block.set_min_profile(valid_profiles[0]);

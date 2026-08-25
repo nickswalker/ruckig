@@ -441,3 +441,34 @@ TEST_CASE("large-coordinates") {
     }
 }
 
+
+TEST_CASE("even-candidate-count-from-flat-extremum") {
+    // States sampled off the solver's own trajectories and replanned from.
+    // Every one of these is comfortably inside its own box -- |v0| below a
+    // seventh of vmax, |a0| at or under amax -- and every one was refused with
+    // ErrorExecutionTimeCalculation.
+    //
+    // Step 1 finds the minimum-time profile under two parameterizations at
+    // once: one direct, one carrying a vanishing initial jerk pulse. The pulse
+    // is the family parameter, and duration is stationary in it at the
+    // extremum, so a pulse the root search cannot resolve below ~3e-7 -- the
+    // square root of machine precision, as it must be for a root that is
+    // double at the family boundary -- still shifts the duration by only its
+    // square, 2e-13. Both survive as separate candidates, the count turns even,
+    // and the block structure, which is read off that count, has nothing to do
+    // with it.
+    //
+    // See Block::merge_closest_until_odd.
+    check_solvable({2.1129567763279566, -0.058519516999922416, 10.0,
+                    2.7893308549822002, 2.5672799511503186, 1.7570439825427755, 5.0, 10.0, 20.0});
+    check_solvable({0.98051164722647755, 0.6779303693334866, -6.0841505094147497,
+                    -0.40520594678257105, -3.2280171032966827, 1.0858567702486877, 5.0, 10.0, 20.0});
+    check_solvable({5.1432675005721222, 0.50376837861080737, -4.6759858738160265,
+                    4.0856712528982282, -2.8576987299028147, 0.37606004878041333, 5.0, 10.0, 20.0});
+    check_solvable({-1.7614434929904783, 0.5136547990620004, -3.977043392849966,
+                    -2.180647171743705, -2.2649165310103641, -3.43690783099904, 5.0, 10.0, 20.0});
+    check_solvable({-8.4607042274163167, -0.060678475872875115, 10.0,
+                    -7.7044060651364026, 2.6273672006001121, 1.2075745748292075, 5.0, 10.0, 20.0});
+    check_solvable({-3.9804495641540121, -0.39647548784743558, 5.5667971766310842,
+                    -3.7697735533814631, 1.2746156499165844, 1.5359234480470736, 5.0, 10.0, 20.0});
+}
