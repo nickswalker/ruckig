@@ -101,7 +101,7 @@ Within the control loop, you need to update the *current state* of the input par
 
 ### Intermediate Waypoints
 
-This fork currently does not support intermediate waypoints. To allocate the necessary memory for a variable number of waypoints beforehand, we need to pass the maximum number of waypoints to Ruckig via
+This fork includes built-in, fully offline support for intermediate waypoints (no cloud API): trajectories through multiple waypoints are calculated locally with the jerk-limited path-tracking algorithm of Kiemel & Kröger (arXiv:2407.13423). To allocate the necessary memory for a variable number of waypoints beforehand, we need to pass the maximum number of waypoints to Ruckig via
 ```.cpp
 Ruckig<6> ruckig {0.001, 8};
 InputParameter<6> input {8};
@@ -114,7 +114,7 @@ input.intermediate_positions = {
   {0.8, ...},
 };
 ```
-
+Waypoint calculation is offline (one-shot) and not real-time capable; per-section kinematic constraints are not supported by the offline planner and are rejected by input validation.
 
 When using *intermediate positions*, both the underlying motion planning problem as well as its calculation changes significantly. In particular, there are some fundamental limitations for jerk-limited online trajectory generation regarding the usage of waypoints. Please find more information about these limitations [here](https://docs.ruckig.com/md_pages_2__intermediate__waypoints.html), and in general we recommend to use
 ```.cpp

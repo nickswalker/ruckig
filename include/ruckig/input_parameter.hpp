@@ -433,11 +433,17 @@ public:
                 }
                 return false;
             }
-            // Waypoint support is not available in this fork (yet).
-            if constexpr (throw_validation_error) {
-                throw RuckigError("intermediate positions are not supported by this fork.");
+            // The offline waypoints calculator plans with the global kinematic
+            // limits only; per-section limits would otherwise be silently
+            // ignored and violated.
+            if (per_section_max_velocity || per_section_max_acceleration || per_section_max_jerk
+                || per_section_min_velocity || per_section_min_acceleration
+                || per_section_max_position || per_section_min_position) {
+                if constexpr (throw_validation_error) {
+                    throw RuckigError("per-section kinematic constraints are not supported by the offline waypoints calculator.");
+                }
+                return false;
             }
-            return false;
 
 
             for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
