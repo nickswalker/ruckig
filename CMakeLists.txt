@@ -72,6 +72,18 @@ if(BUILD_TESTS)
   target_link_libraries(test-target PRIVATE test-dependencies)
   add_test(NAME test-target COMMAND test-target)
 
+  add_executable(test-numerical test/test_numerical.cpp)
+  target_link_libraries(test-numerical PRIVATE test-dependencies)
+  add_test(NAME test-numerical COMMAND test-numerical)
+
+  add_executable(test-stress test/test_stress.cpp)
+  target_link_libraries(test-stress PRIVATE test-dependencies)
+  add_test(NAME test-stress COMMAND test-stress)
+
+  add_executable(test-control-loop test/test_control_loop.cpp)
+  target_link_libraries(test-control-loop PRIVATE test-dependencies)
+  add_test(NAME test-control-loop COMMAND test-control-loop)
+
   add_executable(validation-oracle test/validation_oracle.cpp)
   target_link_libraries(validation-oracle PRIVATE test-dependencies)
   add_executable(reference-enumerator test/reference_enumerator.cpp)
@@ -87,8 +99,10 @@ endif()
 
 if(BUILD_BENCHMARK)
   add_executable(benchmark-target test/benchmark_target.cpp)
-
   target_link_libraries(benchmark-target PRIVATE ruckig)
+
+  add_executable(benchmark-control-loop test/benchmark_control_loop.cpp)
+  target_link_libraries(benchmark-control-loop PRIVATE ruckig)
 endif()
 
 
