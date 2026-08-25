@@ -286,6 +286,37 @@ smooth_trajectory = trackig.calculate_trajectory(target_states, input);
 method with the trajectory given as a `std::vector` of target states. The Tracking interface is available in the Ruckig Pro version.
 
 
+### Tracking Interface (built into this fork)
+
+This fork ships a local, fully offline tracking interface (`include/ruckig/trackig.hpp`, no cloud API): the `Trackig` class follows a moving target signal -- position, velocity, and acceleration per DoF -- under the full kinematic constraints, and composes with the workspace bounds above.
+
+```.cpp
+#include <ruckig/trackig.hpp>
+
+ruckig::Trackig<1> trackig {0.001};  // control cycle [s]
+ruckig::InputParameter<1> input;
+ruckig::OutputParameter<1> output;
+ruckig::TargetState<1> target;       // position / velocity / acceleration of the signal
+
+input.synchronization = ruckig::Synchronization::None;  // recommended: per-DoF following
+input.max_velocity = {3.0};
+input.max_acceleration = {15.0};
+input.max_jerk = {150.0};
+// optional workspace bounds: input.min_position / input.max_position
+
+auto res = trackig.update(target, input, output);  // one control cycle
+output.pass_to_input(input);
+```
+
+Design and semantics:
+- *Reactive*: each cycle re-solves the time-optimal state-to-state problem toward the instantaneous target and steps one cycle along it.
+- *Unreachable targets are clamped*, not refused: a faster-than-possible signal makes the output lag at maximum velocity. Near workspace bounds, targets are projected so their stopping distance fits inside the limits -- using the solver's own stop-distance criterion, so clamped targets satisfy its certificate.
+- *Graceful degradation*: if a cycle fails numerically, the last good trajectory is ridden (never extrapolated past its end). Parked at a wall-pinned target the class keeps reporting `Finished`; `last_calculation_result()` and `cycles_since_new_calculation()` expose any hidden solver refusals.
+- *At-target short-circuit*: when every DoF sits at an at-rest clamped target, no re-solve happens; the exact clamped state is emitted (`output.trajectory` is not refreshed on such cycles).
+- Optional knobs: `target_filter_time_constant` (first-order low-pass on noisy signals), `look_ahead_cycles` (constant-acceleration target extrapolation; bounded to 100; measure before enabling -- see the test suite notes).
+- Intermediate waypoints are not supported by the tracking interface.
+
+
 ### Dynamic Number of Degrees of Freedom
 
 So far, we have told Ruckig the number of DoFs as a template parameter. If you don't know the number of DoFs at compile-time, you can set the template parameter to `ruckig::DynamicDOFs` and pass the DoFs to the constructor:

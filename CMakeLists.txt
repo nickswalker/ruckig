@@ -84,6 +84,10 @@ if(BUILD_TESTS)
   target_link_libraries(test-position-limits PRIVATE test-dependencies)
   add_test(NAME test-position-limits COMMAND test-position-limits)
 
+  add_executable(test-tracking test/test_tracking.cpp)
+  target_link_libraries(test-tracking PRIVATE test-dependencies)
+  add_test(NAME test-tracking COMMAND test-tracking)
+
   add_executable(validation-oracle test/validation_oracle.cpp)
   target_link_libraries(validation-oracle PRIVATE test-dependencies)
   add_executable(reference-enumerator test/reference_enumerator.cpp)
