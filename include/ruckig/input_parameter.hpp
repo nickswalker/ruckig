@@ -43,11 +43,13 @@ class InputParameter {
 
     void initialize() {
         for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+            current_position[dof] = 0.0;
             current_velocity[dof] = 0.0;
-            max_velocity[dof] = std::numeric_limits<double>::infinity();
             current_acceleration[dof] = 0.0;
+            target_position[dof] = 0.0;
             target_velocity[dof] = 0.0;
             target_acceleration[dof] = 0.0;
+            max_velocity[dof] = std::numeric_limits<double>::infinity();
             max_acceleration[dof] = std::numeric_limits<double>::infinity();
             max_jerk[dof] = std::numeric_limits<double>::infinity();
             max_position[dof] = std::numeric_limits<double>::infinity();
@@ -260,6 +262,15 @@ public:
                     return false;
                 }
 
+                const double pMax = max_position[dof];
+                const double pMin = min_position[dof];
+                if (!(pMin <= pMax)) {
+                    if constexpr (throw_validation_error) {
+                        throw RuckigError("minimum position limit " + std::to_string(pMin) + " of DoF " + std::to_string(dof) + " should be smaller than or equal to its maximum position limit " + std::to_string(pMax) + ".");
+                    }
+                    return false;
+                }
+
                 const double vMax = max_velocity[dof];
                 if (!(vMax >= 0.0)) {
                     if constexpr (throw_validation_error) {
@@ -443,6 +454,17 @@ public:
                     throw RuckigError("per-section kinematic constraints are not supported by the offline waypoints calculator.");
                 }
                 return false;
+            }
+            // Same for the global workspace bounds: the waypoints path never
+            // reads them, so accepting them would promise a guarantee the
+            // plan does not have.
+            for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+                if (std::isfinite(min_position[dof]) || std::isfinite(max_position[dof])) {
+                    if constexpr (throw_validation_error) {
+                        throw RuckigError("position limits are not supported by the offline waypoints calculator.");
+                    }
+                    return false;
+                }
             }
 
 

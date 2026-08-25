@@ -95,6 +95,10 @@ private:
     StandardVector<Block, DOFs> blocks;
     StandardVector<double, DOFs> inp_min_velocity, inp_min_acceleration;
 
+    StandardVector<double, DOFs> inp_min_position, inp_max_position;
+    StandardVector<double, DOFs> eff_max_velocity, eff_min_velocity;
+    bool position_limits_active {false};
+
     StandardVector<ControlInterface, DOFs> inp_per_dof_control_interface;
     StandardVector<Synchronization, DOFs> inp_per_dof_synchronization;
     StandardVector<bool, DOFs> inp_enabled;
@@ -275,6 +279,321 @@ private:
         return false;
     }
 
+    //! ---- Position limit (min_position / max_position) enforcement ----
+
+    static double position_limit_tolerance(double limit) {
+        return 1e-8 * std::max(std::abs(limit), 1.0);
+    }
+
+    //! Start position of a profile, including a possible brake pre-trajectory
+    static double profile_start_position(const Profile& profile) {
+        return profile.brake.duration > 0.0 ? profile.brake.p[0] : profile.p[0];
+    }
+
+    //! Exact forward travel until a full stop (v = 0, a = 0) from (v, a)
+    std::pair<double, double> stop_distances(size_t dof, const InputParameter<DOFs, CustomVector>& inp, double v, double a) const {
+        const double j_max = inp.max_jerk[dof];
+        const double a_max = inp.max_acceleration[dof];
+        const double a_min = inp_min_acceleration[dof];
+        if (!std::isinf(j_max)) {
+            return {stop_distance_third_order(v, a, a_min, j_max), stop_distance_third_order(-v, -a, a_max, j_max)};
+        } else if (!std::isinf(a_max) || !std::isinf(a_min)) {
+            return {stop_distance_second_order(v, a_min), stop_distance_second_order(-v, a_max)};
+        }
+        return {0.0, 0.0};
+    }
+
+    //! Check a single profile against the position limits of `dof`.
+    //! Returns (upper_limit_violated, lower_limit_violated). Besides the extrema
+    //! of the profile itself, the end state must leave enough margin for a full
+    //! stop inside the limits, so that the system can always stay in the workspace.
+    std::pair<bool, bool> profile_position_violations(size_t dof, const InputParameter<DOFs, CustomVector>& inp, const Profile& profile) const {
+        // If the current position already lies outside the limits, the
+        // trajectory back inside is still allowed - it must only never move
+        // further outside than its start
+        const double p_start = profile_start_position(profile);
+        const double max_pos = std::max(inp_max_position[dof], p_start);
+        const double min_pos = std::min(inp_min_position[dof], p_start);
+        const double tol_up = position_limit_tolerance(max_pos);
+        const double tol_down = position_limit_tolerance(min_pos);
+
+        const Bound ext = profile.get_position_extrema();
+        bool up = ext.max > max_pos + tol_up;
+        bool down = ext.min < min_pos - tol_down;
+
+        const auto [stop_up, stop_down] = stop_distances(dof, inp, profile.v.back(), profile.a.back());
+        up |= profile.p.back() + stop_up > max_pos + tol_up;
+        down |= profile.p.back() - stop_down < min_pos - tol_down;
+
+        return {up, down};
+    }
+
+    //! Check all candidate profiles of the step-1 block of `dof` against the
+    //! position limits. Returns (upper_violated, lower_violated) over all of them,
+    //! as the synchronization may select any of the block profiles later on.
+    std::pair<bool, bool> block_position_violations(size_t dof) const {
+        // All block profiles share the same start state (see
+        // profile_position_violations for the rationale of relaxing by it)
+        const double p_start = profile_start_position(blocks[dof].p_min);
+        const double max_pos = std::max(inp_max_position[dof], p_start);
+        const double min_pos = std::min(inp_min_position[dof], p_start);
+        const double tol_up = position_limit_tolerance(max_pos);
+        const double tol_down = position_limit_tolerance(min_pos);
+
+        bool up = false;
+        bool down = false;
+        const auto check = [&](const Profile& profile) {
+            const Bound ext = profile.get_position_extrema();
+            up |= ext.max > max_pos + tol_up;
+            down |= ext.min < min_pos - tol_down;
+        };
+
+        check(blocks[dof].p_min);
+        if (blocks[dof].a) {
+            check(blocks[dof].a->profile);
+        }
+        if (blocks[dof].b) {
+            check(blocks[dof].b->profile);
+        }
+        return {up, down};
+    }
+
+    //! Run step 1 for a position-interface DoF with the current effective velocity limits
+    bool run_position_step1(size_t dof, const InputParameter<DOFs, CustomVector>& inp, Profile& p) {
+        if (!std::isinf(inp.max_jerk[dof])) {
+            PositionThirdOrderStep1 step1 {p.p[0], p.v[0], p.a[0], p.pf, p.vf, p.af, eff_max_velocity[dof], eff_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]};
+            return step1.get_profile(p, blocks[dof]);
+        } else if (!std::isinf(inp.max_acceleration[dof])) {
+            PositionSecondOrderStep1 step1 {p.p[0], p.v[0], p.pf, p.vf, eff_max_velocity[dof], eff_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]};
+            return step1.get_profile(p, blocks[dof]);
+        } else {
+            PositionFirstOrderStep1 step1 {p.p[0], p.pf, eff_max_velocity[dof], eff_min_velocity[dof]};
+            return step1.get_profile(p, blocks[dof]);
+        }
+    }
+
+    //! Active position-limit enforcement after step 1: if any block profile of
+    //! `dof` would leave the position limits, shrink the effective velocity
+    //! limits by a bounded search and re-run step 1.
+    //!
+    //! Honest scope: this checks the block's extremal profiles (the left
+    //! endpoints of its feasible duration intervals), not every interior
+    //! duration -- Step 2 can still hand back an interior profile that leaves
+    //! the limits, which the final gate after synchronization catches. What
+    //! this pass buys is an honest `t_min`: `synchronize` then picks a
+    //! duration the tightened DoF can actually serve. Returns false if no
+    //! compliant profile was found within the iteration budget.
+    bool enforce_position_limits_step1(size_t dof, const InputParameter<DOFs, CustomVector>& inp, Profile& p) {
+        constexpr size_t MAX_ITERS {24};
+
+        const auto [up_viol, down_viol] = block_position_violations(dof);
+        if (!up_viol && !down_viol) {
+            return true;
+        }
+
+        bool search_up = up_viol;
+        bool search_down = down_viol;
+        // The search floor is not just vf: below the post-brake start
+        // velocity no profile exists at all (Step 1 has no in-box start),
+        // and probing there only burns iterations conflating "structurally
+        // infeasible" with "too restrictive".
+        double lo_up = std::max(std::max(p.vf, p.v[0]), 0.0);
+        double hi_up = eff_max_velocity[dof];
+        double lo_down = std::max(std::max(-p.vf, -p.v[0]), 0.0);
+        double hi_down = -eff_min_velocity[dof];
+        std::optional<std::pair<double, double>> best;
+
+        for (size_t iter = 0; iter < MAX_ITERS; ++iter) {
+            if (search_up) {
+                eff_max_velocity[dof] = 0.5 * (lo_up + hi_up);
+            }
+            if (search_down) {
+                eff_min_velocity[dof] = -0.5 * (lo_down + hi_down);
+            }
+
+            if (!run_position_step1(dof, inp, p)) {
+                // Too restrictive for any feasible profile: enlarge again
+                if (search_up) {
+                    lo_up = eff_max_velocity[dof];
+                }
+                if (search_down) {
+                    lo_down = -eff_min_velocity[dof];
+                }
+                continue;
+            }
+
+            const auto [up, down] = block_position_violations(dof);
+            if (up) {
+                search_up = true;
+                hi_up = eff_max_velocity[dof];
+            } else if (search_up) {
+                lo_up = eff_max_velocity[dof];
+            }
+            if (down) {
+                search_down = true;
+                hi_down = -eff_min_velocity[dof];
+            } else if (search_down) {
+                lo_down = -eff_min_velocity[dof];
+            }
+
+            if (!up && !down) {
+                best = {eff_max_velocity[dof], eff_min_velocity[dof]};
+                const bool converged_up = !search_up || (hi_up - lo_up) <= 1e-4 * std::max(hi_up, 1.0);
+                const bool converged_down = !search_down || (hi_down - lo_down) <= 1e-4 * std::max(hi_down, 1.0);
+                if (converged_up && converged_down) {
+                    break;
+                }
+            }
+        }
+
+        if (!best) {
+            return false;
+        }
+        eff_max_velocity[dof] = best->first;
+        eff_min_velocity[dof] = best->second;
+        // Leave the block in the compliant state
+        return run_position_step1(dof, inp, p);
+    }
+
+    //! Last-resort repair when a synchronized (step 2 / phase-sync) profile
+    //! leaves the position limits: shrink the effective velocity limits (or the
+    //! clamped target velocity for the velocity interface) by bisection and
+    //! re-run step 2 for this DoF only, keeping the trajectory duration fixed.
+    bool repair_profile_step2(size_t dof, const InputParameter<DOFs, CustomVector>& inp, double duration, Profile& profile) {
+        constexpr size_t MAX_ITERS {16};
+
+        const Profile original = profile;
+        const double t_profile = duration - profile.brake.duration - profile.accel.duration;
+
+        switch (inp_per_dof_control_interface[dof]) {
+            case ControlInterface::Position: {
+                double lo_up = std::max(std::max(profile.vf, profile.v[0]), 0.0);
+                double hi_up = eff_max_velocity[dof];
+                double lo_down = std::max(-profile.vf, -profile.v[0]);
+                double hi_down = -eff_min_velocity[dof];
+                bool search_up = false;
+                bool search_down = false;
+                double v_up = eff_max_velocity[dof];
+                double v_down = eff_min_velocity[dof];
+                std::optional<Profile> best;
+
+                {
+                    const auto [up, down] = profile_position_violations(dof, inp, profile);
+                    search_up |= up;
+                    search_down |= down;
+                    if (!up && !down) {
+                        return true;
+                    }
+                }
+
+                for (size_t iter = 0; iter < MAX_ITERS; ++iter) {
+                    if (search_up) {
+                        v_up = 0.5 * (lo_up + hi_up);
+                    }
+                    if (search_down) {
+                        v_down = -0.5 * (lo_down + hi_down);
+                    }
+
+                    profile = original;
+                    bool found;
+                    if (!std::isinf(inp.max_jerk[dof])) {
+                        PositionThirdOrderStep2 step2 {t_profile, profile.p[0], profile.v[0], profile.a[0], profile.pf, profile.vf, profile.af, v_up, v_down, inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]};
+                        found = step2.get_profile(profile);
+                    } else if (!std::isinf(inp.max_acceleration[dof])) {
+                        PositionSecondOrderStep2 step2 {t_profile, profile.p[0], profile.v[0], profile.pf, profile.vf, v_up, v_down, inp.max_acceleration[dof], inp_min_acceleration[dof]};
+                        found = step2.get_profile(profile);
+                    } else {
+                        PositionFirstOrderStep2 step2 {t_profile, profile.p[0], profile.pf, v_up, v_down};
+                        found = step2.get_profile(profile);
+                    }
+
+                    if (!found) {
+                        // Too restrictive for this fixed duration: enlarge again
+                        if (search_up) {
+                            lo_up = v_up;
+                        }
+                        if (search_down) {
+                            lo_down = -v_down;
+                        }
+                        continue;
+                    }
+
+                    const auto [up, down] = profile_position_violations(dof, inp, profile);
+                    if (up) {
+                        search_up = true;
+                        hi_up = v_up;
+                    } else if (search_up) {
+                        lo_up = v_up;
+                    }
+                    if (down) {
+                        search_down = true;
+                        hi_down = -v_down;
+                    } else if (search_down) {
+                        lo_down = -v_down;
+                    }
+
+                    if (!up && !down) {
+                        best = profile;
+                        break;
+                    }
+                }
+
+                if (best) {
+                    profile = *best;
+                    return true;
+                }
+                profile = original;
+                return false;
+            }
+            case ControlInterface::Velocity: {
+                double lo = 0.0;
+                double hi = std::abs(profile.vf);
+                const double sign = profile.vf < 0.0 ? -1.0 : 1.0;
+                std::optional<Profile> best;
+
+                for (size_t iter = 0; iter < MAX_ITERS; ++iter) {
+                    const double vf = sign * 0.5 * (lo + hi);
+                    profile = original;
+                    profile.vf = vf;
+
+                    bool found;
+                    if (!std::isinf(inp.max_jerk[dof])) {
+                        VelocityThirdOrderStep2 step2 {t_profile, profile.v[0], profile.a[0], vf, profile.af, eff_max_velocity[dof], eff_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]};
+                        found = step2.get_profile(profile);
+                    } else {
+                        VelocitySecondOrderStep2 step2 {t_profile, profile.v[0], vf, inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_velocity[dof], inp_min_velocity[dof]};
+                        found = step2.get_profile(profile);
+                    }
+
+                    if (!found) {
+                        lo = 0.5 * (lo + hi);
+                        continue;
+                    }
+
+                    const auto [up, down] = profile_position_violations(dof, inp, profile);
+                    if (up || down) {
+                        hi = std::abs(vf);
+                    } else {
+                        best = profile;
+                        lo = std::abs(vf);
+                        if (hi - lo <= 1e-4 * std::max(hi, 1.0)) {
+                            break;
+                        }
+                    }
+                }
+
+                if (best) {
+                    profile = *best;
+                    return true;
+                }
+                profile = original;
+                return false;
+            }
+            default:
+                return false;
+        }
+    }
+
 public:
     size_t degrees_of_freedom;
 
@@ -285,6 +604,10 @@ public:
     explicit TargetCalculator(size_t dofs): degrees_of_freedom(dofs) {
         blocks.resize(dofs);
         inp_min_velocity.resize(dofs);
+        inp_min_position.resize(dofs);
+        inp_max_position.resize(dofs);
+        eff_max_velocity.resize(dofs);
+        eff_min_velocity.resize(dofs);
         inp_min_acceleration.resize(dofs);
         inp_per_dof_control_interface.resize(dofs);
         inp_per_dof_synchronization.resize(dofs);
@@ -301,9 +624,15 @@ public:
         was_interrupted = false;
         traj.resize(0);
 
+        position_limits_active = false;
+        for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+            inp_max_position[dof] = inp.max_position[dof];
+            inp_min_position[dof] = inp.min_position[dof];
+            position_limits_active |= std::isfinite(inp_max_position[dof]) || std::isfinite(inp_min_position[dof]);
+        }
+
         for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
             auto& p = traj.profiles[0][dof];
-
             inp_min_velocity[dof] = inp.min_velocity ? inp.min_velocity.value()[dof] : -inp.max_velocity[dof];
             inp_min_acceleration[dof] = inp.min_acceleration ? inp.min_acceleration.value()[dof] : -inp.max_acceleration[dof];
             inp_per_dof_control_interface[dof] = inp.per_dof_control_interface ? inp.per_dof_control_interface.value()[dof] : inp.control_interface;
@@ -320,6 +649,8 @@ public:
                 continue;
             }
 
+            eff_max_velocity[dof] = inp.max_velocity[dof];
+            eff_min_velocity[dof] = inp_min_velocity[dof];
             // The evaluator's own polynomial noise can place a sampled state
             // a few ULP outside the box it was generated in (e.g. v = vmax +
             // 2e-15 on a cruise plateau). Treat such dust as being on the
@@ -346,23 +677,43 @@ public:
             switch (inp_per_dof_control_interface[dof]) {
                 case ControlInterface::Position: {
                     if (!std::isinf(inp.max_jerk[dof])) {
-                        p.brake.get_position_brake_trajectory(cur_v, cur_a, inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]);
-                        // p.accel.get_position_brake_trajectory(inp.target_velocity[dof], inp.target_acceleration[dof], inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]);
+                        if (position_limits_active) {
+                            p.brake.get_position_brake_trajectory_with_position_limits(inp.current_position[dof], cur_v, cur_a, inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof], inp_min_position[dof], inp_max_position[dof]);
+                        } else {
+                            p.brake.get_position_brake_trajectory(cur_v, cur_a, inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]);
+                        }
                     } else if (!std::isinf(inp.max_acceleration[dof])) {
-                        p.brake.get_second_order_position_brake_trajectory(cur_v, inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]);
-                        // p.accel.get_second_order_position_brake_trajectory(inp.target_velocity[dof], inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]);
+                        if (position_limits_active) {
+                            p.brake.get_second_order_position_brake_trajectory_with_position_limits(inp.current_position[dof], cur_v, inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp_min_position[dof], inp_max_position[dof]);
+                        } else {
+                            p.brake.get_second_order_position_brake_trajectory(cur_v, inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]);
+                        }
                     }
                     p.set_boundary(inp.current_position[dof], cur_v, cur_a, inp.target_position[dof], inp.target_velocity[dof], inp.target_acceleration[dof]);
                 } break;
                 case ControlInterface::Velocity: {
                     if (!std::isinf(inp.max_jerk[dof])) {
                         p.brake.get_velocity_brake_trajectory(cur_a, inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]);
-                        // p.accel.get_velocity_brake_trajectory(inp.target_acceleration[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]);
                     } else {
                         p.brake.get_second_order_velocity_brake_trajectory();
-                        // p.accel.get_second_order_velocity_brake_trajectory();
                     }
-                    p.set_boundary_for_velocity(inp.current_position[dof], cur_v, cur_a, inp.target_velocity[dof], inp.target_acceleration[dof]);
+
+                    // With position limits, cap the effective target velocity so
+                    // that a full stop always fits inside the remaining distance
+                    // to the limits. The user's input is not modified.
+                    double target_v = inp.target_velocity[dof];
+                    if (position_limits_active) {
+                        const double p0 = inp.current_position[dof];
+                        const double cap_up = !std::isinf(inp.max_jerk[dof])
+                            ? velocity_cap_third_order(inp_max_position[dof] - p0, inp_min_acceleration[dof], inp.max_jerk[dof])
+                            : (!std::isinf(inp.max_acceleration[dof]) ? velocity_cap_second_order(inp_max_position[dof] - p0, inp_min_acceleration[dof]) : std::numeric_limits<double>::infinity());
+                        const double cap_down = !std::isinf(inp.max_jerk[dof])
+                            ? velocity_cap_third_order(p0 - inp_min_position[dof], inp.max_acceleration[dof], inp.max_jerk[dof])
+                            : (!std::isinf(inp.max_acceleration[dof]) ? velocity_cap_second_order(p0 - inp_min_position[dof], inp.max_acceleration[dof]) : std::numeric_limits<double>::infinity());
+                        target_v = std::min(target_v, cap_up);
+                        target_v = std::max(target_v, -cap_down);
+                    }
+                    p.set_boundary_for_velocity(inp.current_position[dof], cur_v, cur_a, target_v, inp.target_acceleration[dof]);
                 } break;
             }
 
@@ -382,15 +733,12 @@ public:
             bool found_profile {false};
             switch (inp_per_dof_control_interface[dof]) {
                 case ControlInterface::Position: {
-                    if (!std::isinf(inp.max_jerk[dof])) {
-                        PositionThirdOrderStep1 step1 {p.p[0], p.v[0], p.a[0], p.pf, p.vf, p.af, inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]};
-                        found_profile = step1.get_profile(p, blocks[dof]);
-                    } else if (!std::isinf(inp.max_acceleration[dof])) {
-                        PositionSecondOrderStep1 step1 {p.p[0], p.v[0], p.pf, p.vf, inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]};
-                        found_profile = step1.get_profile(p, blocks[dof]);
-                    } else {
-                        PositionFirstOrderStep1 step1 {p.p[0], p.pf, inp.max_velocity[dof], inp_min_velocity[dof]};
-                        found_profile = step1.get_profile(p, blocks[dof]);
+                    found_profile = run_position_step1(dof, inp, p);
+                    if (found_profile && position_limits_active && !enforce_position_limits_step1(dof, inp, p)) {
+                        if constexpr (throw_error) {
+                            throw RuckigError("no profile within position limits found in step 1, dof: " + std::to_string(dof) + " input: " + inp.to_string());
+                        }
+                        return Result::ErrorPositionalLimits;
                     }
                 } break;
                 case ControlInterface::Velocity: {
@@ -534,18 +882,18 @@ public:
                             switch (p.control_signs) {
                                 case Profile::ControlSigns::UDDU: {
                                     if (!std::isinf(inp.max_jerk[dof])) {
-                                        found_time_synchronization &= p.check_with_timing<Profile::ControlSigns::UDDU, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]);
+                                        found_time_synchronization &= p.check_with_timing<Profile::ControlSigns::UDDU, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], eff_max_velocity[dof], eff_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]);
                                     } else if (!std::isinf(inp.max_acceleration[dof])) {
-                                        found_time_synchronization &= p.check_for_second_order_with_timing<Profile::ControlSigns::UDDU, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], -new_phase_control[dof], inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]);
+                                        found_time_synchronization &= p.check_for_second_order_with_timing<Profile::ControlSigns::UDDU, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], -new_phase_control[dof], eff_max_velocity[dof], eff_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]);
                                     } else {
-                                        found_time_synchronization &= p.check_for_first_order_with_timing<Profile::ControlSigns::UDDU, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], inp.max_velocity[dof], inp_min_velocity[dof]);
+                                        found_time_synchronization &= p.check_for_first_order_with_timing<Profile::ControlSigns::UDDU, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], eff_max_velocity[dof], eff_min_velocity[dof]);
                                     }
                                 } break;
                                 case Profile::ControlSigns::UDUD: {
                                     if (!std::isinf(inp.max_jerk[dof])) {
-                                        found_time_synchronization &= p.check_with_timing<Profile::ControlSigns::UDUD, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]);
+                                        found_time_synchronization &= p.check_with_timing<Profile::ControlSigns::UDUD, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], eff_max_velocity[dof], eff_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]);
                                     } else {
-                                        found_time_synchronization &= p.check_for_second_order_with_timing<Profile::ControlSigns::UDUD, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], -new_phase_control[dof], inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]);
+                                        found_time_synchronization &= p.check_for_second_order_with_timing<Profile::ControlSigns::UDUD, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], -new_phase_control[dof], eff_max_velocity[dof], eff_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]);
                                     }
                                 } break;
                             }
@@ -554,16 +902,16 @@ public:
                             switch (p.control_signs) {
                                 case Profile::ControlSigns::UDDU: {
                                     if (!std::isinf(inp.max_jerk[dof])) {
-                                        found_time_synchronization &= p.check_for_velocity_with_timing<Profile::ControlSigns::UDDU, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof], inp.max_velocity[dof], inp_min_velocity[dof]);
+                                        found_time_synchronization &= p.check_for_velocity_with_timing<Profile::ControlSigns::UDDU, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof], eff_max_velocity[dof], eff_min_velocity[dof]);
                                     } else {
-                                        found_time_synchronization &= p.check_for_second_order_velocity_with_timing<Profile::ControlSigns::UDDU, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_velocity[dof], inp_min_velocity[dof]);
+                                        found_time_synchronization &= p.check_for_second_order_velocity_with_timing<Profile::ControlSigns::UDDU, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], eff_max_velocity[dof], eff_min_velocity[dof]);
                                     }
                                 } break;
                                 case Profile::ControlSigns::UDUD: {
                                     if (!std::isinf(inp.max_jerk[dof])) {
-                                        found_time_synchronization &= p.check_for_velocity_with_timing<Profile::ControlSigns::UDUD, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof], inp.max_velocity[dof], inp_min_velocity[dof]);
+                                        found_time_synchronization &= p.check_for_velocity_with_timing<Profile::ControlSigns::UDUD, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof], eff_max_velocity[dof], eff_min_velocity[dof]);
                                     } else {
-                                        found_time_synchronization &= p.check_for_second_order_velocity_with_timing<Profile::ControlSigns::UDUD, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_velocity[dof], inp_min_velocity[dof]);
+                                        found_time_synchronization &= p.check_for_second_order_velocity_with_timing<Profile::ControlSigns::UDUD, Profile::ReachedLimits::NONE>(t_profile, new_phase_control[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], eff_max_velocity[dof], eff_min_velocity[dof]);
                                     }
                                 } break;
                             }
@@ -610,22 +958,22 @@ public:
             switch (inp_per_dof_control_interface[dof]) {
                 case ControlInterface::Position: {
                     if (!std::isinf(inp.max_jerk[dof])) {
-                        PositionThirdOrderStep2 step2 {t_profile, p.p[0], p.v[0], p.a[0], p.pf, p.vf, p.af, inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]};
+                        PositionThirdOrderStep2 step2 {t_profile, p.p[0], p.v[0], p.a[0], p.pf, p.vf, p.af, eff_max_velocity[dof], eff_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]};
                         found_time_synchronization = step2.get_profile(p);
                     } else if (!std::isinf(inp.max_acceleration[dof])) {
-                        PositionSecondOrderStep2 step2 {t_profile, p.p[0], p.v[0], p.pf, p.vf, inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]};
+                        PositionSecondOrderStep2 step2 {t_profile, p.p[0], p.v[0], p.pf, p.vf, eff_max_velocity[dof], eff_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]};
                         found_time_synchronization = step2.get_profile(p);
                     } else {
-                        PositionFirstOrderStep2 step2 {t_profile, p.p[0], p.pf, inp.max_velocity[dof], inp_min_velocity[dof]};
+                        PositionFirstOrderStep2 step2 {t_profile, p.p[0], p.pf, eff_max_velocity[dof], eff_min_velocity[dof]};
                         found_time_synchronization = step2.get_profile(p);
                     }
                 } break;
                 case ControlInterface::Velocity: {
                     if (!std::isinf(inp.max_jerk[dof])) {
-                        VelocityThirdOrderStep2 step2 {t_profile, p.v[0], p.a[0], p.vf, p.af, inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]};
+                        VelocityThirdOrderStep2 step2 {t_profile, p.v[0], p.a[0], p.vf, p.af, eff_max_velocity[dof], eff_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]};
                         found_time_synchronization = step2.get_profile(p);
                     } else {
-                        VelocitySecondOrderStep2 step2 {t_profile, p.v[0], p.vf, inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_velocity[dof], inp_min_velocity[dof]};
+                        VelocitySecondOrderStep2 step2 {t_profile, p.v[0], p.vf, inp.max_acceleration[dof], inp_min_acceleration[dof], eff_max_velocity[dof], eff_min_velocity[dof]};
                         found_time_synchronization = step2.get_profile(p);
                     }
                 } break;
@@ -725,31 +1073,152 @@ public:
     //! deterministic and bounded to one extra solve on the failure path.
     template<bool throw_error>
     Result calculate(const InputParameter<DOFs, CustomVector>& inp, Trajectory<DOFs, CustomVector>& traj, double delta_time, bool& was_interrupted) {
-        Result result = calculate_attempt<throw_error>(inp, traj, delta_time, was_interrupted);
-        if (!was_interrupted && (result == Result::ErrorExecutionTimeCalculation || result == Result::ErrorSynchronizationCalculation)) {
-            auto inp_retry = inp;
+        // Closed-form infeasibility certificates, checked before any solve:
+        // for the position interface the trajectory ends exactly at the
+        // user's (pf, vf, af), so if that state cannot come to rest inside
+        // the limits no repair knob can ever help -- every profile of every
+        // duration violates. Refusing here removes exactly the inputs on
+        // which the bounded searches below would burn their full budget for
+        // nothing. The same certificate applies to a start state that is
+        // inside the box (one outside is allowed back in; see
+        bool limits_active {false};
+        for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+            limits_active |= std::isfinite(inp.max_position[dof]) || std::isfinite(inp.min_position[dof]);
+        }
+        if (limits_active) {
             for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
-                if (!inp_retry.enabled[dof]) {
+                if (!inp.enabled[dof] || (inp.per_dof_control_interface ? inp.per_dof_control_interface.value()[dof] : inp.control_interface) != ControlInterface::Position) {
                     continue;
                 }
-                const double v_min = inp_retry.min_velocity ? inp_retry.min_velocity.value()[dof] : -inp_retry.max_velocity[dof];
-                const double a_min = inp_retry.min_acceleration ? inp_retry.min_acceleration.value()[dof] : -inp_retry.max_acceleration[dof];
-                const double step_v = 8.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(inp_retry.current_velocity[dof]));
-                const double step_a = 8.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(inp_retry.current_acceleration[dof]));
-                const double v_center = 0.5 * (inp_retry.max_velocity[dof] + v_min);
-                const double a_center = 0.5 * (inp_retry.max_acceleration[dof] + a_min);
-                inp_retry.current_velocity[dof] += std::clamp(v_center - inp_retry.current_velocity[dof], -step_v, step_v);
-                inp_retry.current_acceleration[dof] += std::clamp(a_center - inp_retry.current_acceleration[dof], -step_a, step_a);
 
-                // Target states on a family-selection boundary (e.g. target
-                // acceleration exactly at a profile switch) degenerate the
-                // same way; nudge them by the same infinitesimal amount.
-                const double vf_center = 0.5 * (inp_retry.max_velocity[dof] + v_min);
-                const double af_center = 0.5 * (inp_retry.max_acceleration[dof] + a_min);
-                inp_retry.target_velocity[dof] += std::clamp(vf_center - inp_retry.target_velocity[dof], -step_v, step_v);
-                inp_retry.target_acceleration[dof] += std::clamp(af_center - inp_retry.target_acceleration[dof], -step_a, step_a);
+                const double p_max = inp.max_position[dof];
+                const double p_min = inp.min_position[dof];
+                const double j_max = inp.max_jerk[dof];
+                const double a_max = inp.max_acceleration[dof];
+                const double a_min = inp.min_acceleration ? inp.min_acceleration.value()[dof] : -inp.max_acceleration[dof];
+                const auto stop_up = [&](double v, double a) {
+                    return !std::isinf(j_max) ? stop_distance_third_order(v, a, a_min, j_max) : stop_distance_second_order(v, a_min);
+                };
+                const auto stop_down = [&](double v, double a) {
+                    return !std::isinf(j_max) ? stop_distance_third_order(-v, -a, a_max, j_max) : stop_distance_second_order(-v, a_max);
+                };
+
+                const double pf = inp.target_position[dof];
+                if (pf + stop_up(inp.target_velocity[dof], inp.target_acceleration[dof]) > p_max + position_limit_tolerance(p_max)
+                    || pf - stop_down(inp.target_velocity[dof], inp.target_acceleration[dof]) < p_min - position_limit_tolerance(p_min)) {
+                    if constexpr (throw_error) {
+                        throw RuckigError("target state of DoF " + std::to_string(dof) + " cannot come to rest inside the position limits, input: " + inp.to_string());
+                    }
+                    return Result::ErrorPositionalLimits;
+                }
+
+                const double p0 = inp.current_position[dof];
+                if (p0 >= p_min && p0 <= p_max
+                    && (p0 + stop_up(inp.current_velocity[dof], inp.current_acceleration[dof]) > p_max + position_limit_tolerance(p_max)
+                        || p0 - stop_down(inp.current_velocity[dof], inp.current_acceleration[dof]) < p_min - position_limit_tolerance(p_min))) {
+                    if constexpr (throw_error) {
+                        throw RuckigError("current state of DoF " + std::to_string(dof) + " cannot stay inside the position limits, input: " + inp.to_string());
+                    }
+                    return Result::ErrorPositionalLimits;
+                }
             }
-            result = calculate_attempt<throw_error>(inp_retry, traj, delta_time, was_interrupted);
+        }
+
+        // A synchronized plan whose per-DoF repair fails at the fixed
+        // t_sync may still be servable at a longer duration: tightening the
+        // offending DoF's velocity box raises its honest minimum duration.
+        // One bounded resynchronization attempt covers that class; states
+        // whose excursion floor is duration-independent fail again and are
+        // reported, which is correct.
+        Result result {Result::Working};
+        constexpr size_t MAX_RESYNC_RETRIES {1};
+        // The retry tightens the offending DoF's own kinematic box in an
+        // input copy -- the same channel as the degeneracy retry below --
+        // because calculate_attempt re-derives its effective box from the
+        // input on every solve.
+        std::optional<InputParameter<DOFs, CustomVector>> resync_inp;
+        const InputParameter<DOFs, CustomVector>* active_inp = &inp;
+        for (size_t attempt = 0; attempt <= MAX_RESYNC_RETRIES; ++attempt) {
+            result = calculate_attempt<throw_error>(*active_inp, traj, delta_time, was_interrupted);
+            if (attempt == 0 && !was_interrupted && (result == Result::ErrorExecutionTimeCalculation || result == Result::ErrorSynchronizationCalculation)) {
+                auto inp_retry = inp;
+                for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+                    if (!inp_retry.enabled[dof]) {
+                        continue;
+                    }
+                    const double v_min = inp_retry.min_velocity ? inp_retry.min_velocity.value()[dof] : -inp_retry.max_velocity[dof];
+                    const double a_min = inp_retry.min_acceleration ? inp_retry.min_acceleration.value()[dof] : -inp_retry.max_acceleration[dof];
+                    const double step_v = 8.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(inp_retry.current_velocity[dof]));
+                    const double step_a = 8.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(inp_retry.current_acceleration[dof]));
+                    const double v_center = 0.5 * (inp_retry.max_velocity[dof] + v_min);
+                    const double a_center = 0.5 * (inp_retry.max_acceleration[dof] + a_min);
+                    inp_retry.current_velocity[dof] += std::clamp(v_center - inp_retry.current_velocity[dof], -step_v, step_v);
+                    inp_retry.current_acceleration[dof] += std::clamp(a_center - inp_retry.current_acceleration[dof], -step_a, step_a);
+
+                    // Target states on a family-selection boundary (e.g. target
+                    // acceleration exactly at a profile switch) degenerate the
+                    // same way; nudge them by the same infinitesimal amount.
+                    const double vf_center = 0.5 * (inp_retry.max_velocity[dof] + v_min);
+                    const double af_center = 0.5 * (inp_retry.max_acceleration[dof] + a_min);
+                    inp_retry.target_velocity[dof] += std::clamp(vf_center - inp_retry.target_velocity[dof], -step_v, step_v);
+                    inp_retry.target_acceleration[dof] += std::clamp(af_center - inp_retry.target_acceleration[dof], -step_a, step_a);
+                }
+                result = calculate_attempt<throw_error>(inp_retry, traj, delta_time, was_interrupted);
+            }
+
+            if (result != Result::Working || !limits_active) {
+                break;
+            }
+
+            // Final position-limit gate: the synchronization may hand back a
+            // profile that leaves the workspace even though every Step-1
+            // block was compliant. Try a fixed-duration per-DoF repair, then
+            // one resynchronization with a tightened velocity box.
+            bool gate_failed {false};
+            size_t failed_dof {0};
+            for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+                if (!inp.enabled[dof]) {
+                    continue;
+                }
+
+                const auto [up, down] = profile_position_violations(dof, inp, traj.profiles[0][dof]);
+                if (!up && !down) {
+                    continue;
+                }
+
+                Profile repaired = traj.profiles[0][dof];
+                if (repair_profile_step2(dof, inp, traj.duration, repaired)) {
+                    traj.profiles[0][dof] = repaired;
+                    continue;
+                }
+
+                gate_failed = true;
+                failed_dof = dof;
+                break;
+            }
+
+            if (!gate_failed) {
+                return Result::Working;
+            }
+            if (attempt < MAX_RESYNC_RETRIES && inp_per_dof_control_interface[failed_dof] == ControlInterface::Position) {
+                if (!resync_inp) {
+                    resync_inp = inp;
+                }
+                // Halving the velocity box raises this DoF's honest minimum
+                // duration, so synchronize must pick a longer -- and for the
+                // tightened DoF compliant -- shared duration.
+                resync_inp.value().max_velocity[failed_dof] *= 0.5;
+                if (resync_inp.value().min_velocity) {
+                    resync_inp.value().min_velocity.value()[failed_dof] *= 0.5;
+                }
+                active_inp = &resync_inp.value();
+                continue;
+            }
+
+            if constexpr (throw_error) {
+                throw RuckigError("trajectory of DoF " + std::to_string(failed_dof) + " exceeds position limits, input: " + inp.to_string());
+            }
+            return Result::ErrorPositionalLimits;
         }
         return result;
     }

@@ -144,8 +144,8 @@ Vector max_velocity;
 Vector max_acceleration;
 Vector max_jerk; // Initialized to infinity
 
-Vector max_position; // Initialized to infinity (only in Pro Version)
-Vector min_position; // Initialized to -infinity (only in Pro Version)
+Vector max_position; // Initialized to infinity. Workspace bound, enforced by the solver.
+Vector min_position; // Initialized to -infinity. Workspace bound, enforced by the solver.
 
 std::optional<Vector> min_velocity; // If not given, the negative maximum velocity will be used.
 std::optional<Vector> min_acceleration; // If not given, the negative maximum acceleration will be used.
@@ -170,6 +170,7 @@ On top of the current state, target state, and constraints, Ruckig allows for a 
 - The control interface (position or velocity control) can be switched easily. For example, a stop trajectory or visual servoing can be easily implemented with the velocity interface.
 - Different synchronization behaviors (i.a. phase, time, or no synchonization) are implemented. Phase synchronization results in straight-line motions.
 - The trajectory duration might be constrained to a multiple of the control cycle. This way, the *exact* state can be reached at a control loop execution.
+- A *position limit* (`min_position` / `max_position`) restricts the workspace per DoF. The generated trajectory is guaranteed to stay inside the limits (its exact position extrema are checked against them), and its end state always keeps a full-stop margin inside the limits so the system can never be forced out of its workspace. A start state outside the limits is brought back inward, never deeper out. When no compliant trajectory exists, `Result::ErrorPositionalLimits` is returned instead of a silently violating plan. Internally this works through an effective velocity limit: if any profile of a solution would leave the limits, the velocity box is shrunk until the whole feasible duration interval complies.
 
 We refer to the [API documentation](https://docs.ruckig.com/namespaceruckig.html) of the enumerations within the `ruckig` namespace for all available options.
 

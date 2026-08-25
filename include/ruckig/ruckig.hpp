@@ -417,7 +417,13 @@ public:
             const auto stop = std::chrono::steady_clock::now();
             output.calculation_duration = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start).count() / 1000.0;
 
-            if (result != Result::Working && result != Result::ErrorPositionalLimits) {
+            // ErrorPositionalLimits is terminal: no trajectory is delivered.
+            // A plan that leaves the workspace must not be sampled into the
+            // plant -- a controller driving into a wall cannot rely on a
+            // later call succeeding the way an out-of-box velocity state
+            // can -- and on the Step-1 path the stored trajectory is not
+            // even fully computed. The caller owns recovery.
+            if (result != Result::Working) {
                 return result;
             }
 
