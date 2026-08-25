@@ -208,6 +208,20 @@ class Profile {
     }
 
 public:
+    //! The tolerances `check` itself applies when deciding whether a candidate
+    //! reaches its target, exposed so that a caller re-validating a solution
+    //! that was computed in different coordinates can hold it to the same bar
+    //! as a native solve. See `target_eps`.
+    static inline double reached_position_eps(double scale_1, double scale_2) {
+        return target_eps(p_precision, scale_1, scale_2);
+    }
+    static inline double reached_velocity_eps(double scale_1, double scale_2) {
+        return target_eps(v_precision, scale_1, scale_2);
+    }
+    static inline double reached_acceleration_eps(double scale_1, double scale_2) {
+        return target_eps(a_precision, scale_1, scale_2);
+    }
+
     std::array<double, 7> t, t_sum, j;
     std::array<double, 8> a, v, p;
 
