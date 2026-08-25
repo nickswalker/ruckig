@@ -40,6 +40,11 @@ target_include_directories(ruckig PUBLIC
 )
 target_link_libraries(ruckig PUBLIC)
 
+option(RUCKIG_ENABLE_NATIVE_CPU "Build for the host CPU (-march=native); measured ~4-16%% faster on the benchmark suites. Off by default for portable binaries." OFF)
+if(RUCKIG_ENABLE_NATIVE_CPU AND NOT MSVC)
+  target_compile_options(ruckig PRIVATE -march=native)
+endif()
+
 if(MSVC)
   target_compile_definitions(ruckig PUBLIC _USE_MATH_DEFINES)
 endif()
