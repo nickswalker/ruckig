@@ -667,6 +667,13 @@ public:
                     if (!inp_enabled[dof]) {
                         continue;
                     }
+                    // Only a DoF whose own budget is (near-)tightest can be
+                    // ridden outside its limits by this failure mode; DoFs
+                    // with comfortable limits get the same answer from their
+                    // own profile checks, so skip the sampling for them.
+                    if (inp.max_velocity[dof] > 2.0 * v_min_mag && inp.max_jerk[dof] > 2.0 * j_min_mag) {
+                        continue;
+                    }
                     // An excursion the DoF's own boundary states force is not
                     // something synchronization did, and refusing it reports the
                     // library for obeying physics. Solve such a DoF entirely on
