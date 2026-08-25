@@ -366,10 +366,11 @@ TEST_CASE("[control-loop] ErrorPositionalLimits is terminal") {
     CHECK(output.time == 0.0);
 }
 
-TEST_CASE("[target] waypoints reject position limits") {
-    // H2: the offline waypoints calculator never reads workspace bounds;
-    // accepting them would promise a guarantee the plan does not have.
-    Ruckig<1> otg;
+TEST_CASE("[waypoints] position limits are accepted and enforced") {
+    // H2, resolved by implementation: the offline waypoints calculator now
+    // threads workspace bounds into every section solve. A chain that stays
+    // inside the bounds is accepted; a chain leaving them is refused.
+    Ruckig<1> otg {0, 1};  // room for 1 intermediate waypoint
     InputParameter<1> input {1};
     Trajectory<1> traj;
     input.intermediate_positions = {{0.5}};
@@ -379,7 +380,30 @@ TEST_CASE("[target] waypoints reject position limits") {
     input.max_jerk = {1.0};
     input.min_position = {-1.0};
     input.max_position = {2.0};
-    CHECK(otg.calculate(input, traj) == Result::ErrorInvalidInput);
+    REQUIRE(otg.calculate(input, traj) == Result::Working);
+
+    // Sampled motion stays inside the bounds
+    double worst_lo {1e9}, worst_hi {-1e9};
+    for (int k = 0; k <= 200; ++k) {
+        double p {0.0};
+        traj.at_time(traj.get_duration() * k / 200.0, p);
+        worst_lo = std::min(worst_lo, p);
+        worst_hi = std::max(worst_hi, p);
+    }
+    CHECK(worst_lo >= -1.0 - 1e-6);
+    CHECK(worst_hi <= 2.0 + 1e-6);
+
+    // A waypoint outside the bounds refuses before any expensive work
+    InputParameter<1> outside {1};
+    outside.intermediate_positions = {{3.0}};
+    outside.target_position = {1.0};
+    outside.max_velocity = {1.0};
+    outside.max_acceleration = {1.0};
+    outside.max_jerk = {1.0};
+    outside.min_position = {-1.0};
+    outside.max_position = {2.0};
+    Trajectory<1> traj_outside;
+    CHECK(otg.calculate(outside, traj_outside) == Result::ErrorPositionalLimits);
 }
 
 TEST_CASE("[brake] decelerating state inside its stop budget is not braked") {

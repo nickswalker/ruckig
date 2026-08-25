@@ -311,3 +311,40 @@ TEST_CASE("waypoints-randomized-contracts") {
     CHECK(limit_failures == 0);
     CHECK(waypoint_misses == 0);
 }
+TEST_CASE("[waypoints] position limits are enforced on waypoint chains") {
+    // Workspace bounds thread into every section micro-solve: an in-box
+    // chain solves and its samples stay inside; a chain leaving the bounds
+    // refuses with ErrorPositionalLimits before any expensive work.
+    Ruckig<2> otg {0, 1};  // room for 1 intermediate waypoint
+    InputParameter<2> input {1};
+    Trajectory<2> traj;
+    input.intermediate_positions = {{0.5, 0.4}};
+    input.target_position = {1.5, -0.6};
+    input.max_velocity = {2.0, 2.0};
+    input.max_acceleration = {5.0, 5.0};
+    input.max_jerk = {10.0, 10.0};
+    input.min_position = {-1.0, -1.0};
+    input.max_position = {2.0, 1.0};
+    REQUIRE(otg.calculate(input, traj) == Result::Working);
+
+    const auto path = sample_and_check_limits(traj, input, 1e-6, 1e-6);
+    for (const auto& p : path) {
+        REQUIRE(p[0] >= -1.0 - 1e-6);
+        REQUIRE(p[0] <= 2.0 + 1e-6);
+        REQUIRE(p[1] >= -1.0 - 1e-6);
+        REQUIRE(p[1] <= 1.0 + 1e-6);
+    }
+
+    InputParameter<2> outside {1};
+    outside.intermediate_positions = {{0.5, 3.0}};  // DoF 1 leaves its box
+    outside.target_position = {1.5, -0.6};
+    outside.max_velocity = {2.0, 2.0};
+    outside.max_acceleration = {5.0, 5.0};
+    outside.max_jerk = {10.0, 10.0};
+    outside.min_position = {-1.0, -1.0};
+    outside.max_position = {2.0, 1.0};
+    Trajectory<2> traj_outside;
+    CHECK(otg.calculate(outside, traj_outside) == Result::ErrorPositionalLimits);
+}
+
+

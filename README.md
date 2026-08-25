@@ -121,6 +121,7 @@ When using *intermediate positions*, both the underlying motion planning problem
 input.intermediate_positions = ruckig.filter_intermediate_positions(input.intermediate_positions, {0.1, ...});
 ```
 to filter waypoints according to a (high) threshold distance. Setting *interrupt_calculation_duration* makes sure to be real-time capable by refining the solution in the next control invocation. Note that this is a soft interruption of the calculation. Currently, no minimum or discrete durations are supported when using intermediate positions.
+Position limits (`min_position` / `max_position`) are enforced on waypoint chains: every point of the chain must lie inside the bounds (`ErrorPositionalLimits` otherwise), and the per-section micro-solves carry the bounds so no section leaves the workspace.
 
 
 ### Input Parameter

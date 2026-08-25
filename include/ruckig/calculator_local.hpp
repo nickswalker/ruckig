@@ -64,6 +64,7 @@ class LocalWaypointsCalculator {
 
     struct DofLimits {
         double vmax, vmin, amax, amin, jmax;
+        double pmin, pmax;  // effective workspace bounds (infinite when unset)
     };
 
     //! Per-DoF 1-D path: only sections between local extrema.
@@ -120,6 +121,8 @@ class LocalWaypointsCalculator {
         bs_input.max_jerk[0] = lim.jmax;
         (*bs_input.min_velocity)[0] = lim.vmin;
         (*bs_input.min_acceleration)[0] = lim.amin;
+        bs_input.min_position[0] = lim.pmin;
+        bs_input.max_position[0] = lim.pmax;
         bs_input.enabled[0] = true;
         bs_input.control_interface = ControlInterface::Position;
         bs_input.synchronization = Synchronization::Time;
@@ -254,6 +257,8 @@ class LocalWaypointsCalculator {
             dof_limits[d].jmax = input.max_jerk[d];
             dof_limits[d].vmin = input.min_velocity ? (*input.min_velocity)[d] : -input.max_velocity[d];
             dof_limits[d].amin = input.min_acceleration ? (*input.min_acceleration)[d] : -input.max_acceleration[d];
+            dof_limits[d].pmin = input.min_position[d];
+            dof_limits[d].pmax = input.max_position[d];
         }
 
         const size_t n_sec = n_waypoints_ - 1;
@@ -1603,6 +1608,27 @@ class LocalWaypointsCalculator {
         sim_dt = (delta_time > 0.0) ? std::min(0.0025, delta_time) : 0.0025;
 
         build_geometry(input);
+
+        // Every point of the waypoint chain (current state, intermediates,
+        // target) must lie inside the workspace bounds. The per-section
+        // micro-solves enforce the bounds along the way; this check refuses,
+        // before any expensive work, a chain that leaves the workspace
+        // outright.
+        for (size_t d = 0; d < degrees_of_freedom; ++d) {
+            if (!input.enabled[d]) {
+                continue;
+            }
+            for (size_t k = 0; k < n_waypoints_; ++k) {
+                const double w = wp_pos(d, k);
+                if (w < dof_limits[d].pmin || w > dof_limits[d].pmax) {
+                    if constexpr (throw_error) {
+                        throw RuckigError("waypoint chain of DoF " + std::to_string(d) + " leaves the position limits.");
+                    }
+                    return Result::ErrorPositionalLimits;
+                }
+            }
+        }
+
         compute_accel_ranges(input);
 
         // Compute the per-DoF fast trajectories used to seed u_ref. The paper
@@ -1680,6 +1706,8 @@ class LocalWaypointsCalculator {
                 segment_input.max_velocity[d] = input.max_velocity[d];
                 segment_input.max_acceleration[d] = input.max_acceleration[d];
                 segment_input.max_jerk[d] = input.max_jerk[d];
+                segment_input.min_position[d] = input.min_position[d];
+                segment_input.max_position[d] = input.max_position[d];
                 segment_input.enabled[d] = input.enabled[d];
             }
             segment_input.min_velocity = input.min_velocity;

@@ -455,18 +455,6 @@ public:
                 }
                 return false;
             }
-            // Same for the global workspace bounds: the waypoints path never
-            // reads them, so accepting them would promise a guarantee the
-            // plan does not have.
-            for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
-                if (std::isfinite(min_position[dof]) || std::isfinite(max_position[dof])) {
-                    if constexpr (throw_validation_error) {
-                        throw RuckigError("position limits are not supported by the offline waypoints calculator.");
-                    }
-                    return false;
-                }
-            }
-
 
             for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
                 const double jMax = max_jerk[dof];
