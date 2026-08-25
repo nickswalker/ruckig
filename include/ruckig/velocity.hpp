@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <optional>
 
 
@@ -20,9 +19,10 @@ class VelocityThirdOrderStep1 {
 
     // Max 12 valid profiles: per direction parameterization at most
     // 2 (NONE) + 1 (ACC0) + 1 (VEL touch) + 2 (ACC0_ACC1 vertices); one extra
-    // slot carries the boundary between candidates.
-    using ProfileIter = std::array<Profile, 13>::iterator;
-    std::array<Profile, 13> valid_profiles;
+    // slot carries the boundary between candidates. All slots live in the
+    // block itself (`&block.p_min`, see `get_profile`).
+    using ProfileIter = Profile*;
+    Profile* valid_profiles_end {nullptr};
     void time_acc0(ProfileIter& profile, double aMax, double aMin, double jMax, bool return_after_found) const;
     void time_acc0_acc1(ProfileIter& profile, double aMax, double aMin, double jMax, bool return_after_found) const;
     void time_all_vel(ProfileIter& profile, double aMax, double aMin, double jMax, bool return_after_found) const;
@@ -32,7 +32,7 @@ class VelocityThirdOrderStep1 {
     bool time_all_single_step(Profile* profile, double aMax, double aMin, double jMax) const;
 
     inline void add_profile(ProfileIter& profile) const {
-        if (profile + 1 == valid_profiles.cend()) {
+        if (profile + 1 == valid_profiles_end) {
             return;
         }
         const auto prev_profile = profile;

@@ -11,38 +11,25 @@
 // Decision per GOAL.md:220 -- Block construction: live-slot scheme chosen
 // over bug-surface's conservative-interval scheme. This file adopts
 // numerical-stability's slot-owning Block wholesale:
-//   - Block owns candidate slots of Step1 searches (p_min + candidates[5],
-//     6d34a6/12e559c) -- searches build candidates in live Block slots,
-//     Block::calculate_block restructured to (Block&, size_t, const Profile&)
-//     with boundary brake restoration and extra_duration handling.
+//   - Every Step1 search builds its candidates in live Block slots
+//     (p_min + candidates, 6d34a6/12e559c); Block::calculate_block is
+//     restructured to (Block&, size_t, const Profile&) with boundary brake
+//     restoration and extra_duration handling.
 //   - Duplicate merging via relative duration tolerance 256*eps (fixes #255/#216,
 //     issues #240/#255) instead of absolute epsilon guards.
-// Hybrid overlay per integration reconcilation: bug-surface's
-// `intervals_lower_bound` is retained as orthogonal field. Numerical removed
-// extended families, but integration's velocity_third_step1.cpp still lowers
-// t_min via ACC0_ACC1/VEL families and sets intervals_lower_bound = t_min
-// before the lowering, to avoid over-blocking. Keeping the field + guard in
-// is_blocked() keeps compilability and correctness until velocity is fully
-// ported; it does not conflict with live-slot ownership.
+// Integration's velocity interface runs its extended families (ACC0_ACC1
+// vertices, velocity-bound touch) against the same slots but lets them
+// compete only for p_min/t_min -- their durations form continuous reachable
+// ranges rather than isolated extrema, so claiming blocked intervals from
+// them is neither needed nor obviously sound. When such a family undercuts
+// t_min, `intervals_lower_bound` keeps the stale interval landscape below
+// the legacy minimum from over-blocking; see the field comment below.
 
 namespace ruckig {
 
 //! Which times are possible for synchronization?
 class Block {
     inline static void remove_profile(Profile* valid_profiles, size_t& valid_profile_counter, size_t index) {
-        for (size_t i = index; i < valid_profile_counter - 1; ++i) {
-            valid_profiles[i] = valid_profiles[i + 1];
-        }
-        valid_profile_counter -= 1;
-    }
-
-    // Legacy array overload retained for velocity_third_step1's 13-slot
-    // extended-family search (orthogonal to live-slot). Kept so that
-    // velocity's `Block::calculate_block(block, array<Profile,13>, n)` keeps
-    // compiling until it is ported to slot-owning candidates. Delegates to
-    // same relative-tolerance duplicate merging.
-    template<size_t N>
-    inline static void remove_profile(std::array<Profile, N>& valid_profiles, size_t& valid_profile_counter, size_t index) {
         for (size_t i = index; i < valid_profile_counter - 1; ++i) {
             valid_profiles[i] = valid_profiles[i + 1];
         }
@@ -128,45 +115,6 @@ class Block {
         }
     }
 
-    //! The same, for the array-held candidates of the velocity interface's
-    //! extended-family search.
-    template<size_t N>
-    inline static void merge_closest_until_odd(std::array<Profile, N>& valid_profiles, size_t& valid_profile_counter) {
-        while (valid_profile_counter > 2 && valid_profile_counter % 2 == 0) {
-            size_t drop = 1;
-            double closest = std::numeric_limits<double>::infinity();
-            for (size_t i = 0; i + 1 < valid_profile_counter; ++i) {
-                for (size_t j = i + 1; j < valid_profile_counter; ++j) {
-                    const double d_i = valid_profiles[i].t_sum.back();
-                    const double d_j = valid_profiles[j].t_sum.back();
-                    const double gap = std::abs(d_j - d_i) / std::max(1.0, std::max(std::abs(d_i), std::abs(d_j)));
-                    if (gap < closest) {
-                        closest = gap;
-                        drop = (d_i < d_j) ? j : i;
-                    }
-                }
-            }
-            remove_profile<N>(valid_profiles, valid_profile_counter, drop);
-        }
-    }
-
-    template<size_t N>
-    inline static void remove_duplicate_profiles(std::array<Profile, N>& valid_profiles, size_t& valid_profile_counter) {
-        constexpr double rel_tolerance {256 * std::numeric_limits<double>::epsilon()};
-
-        for (size_t i = 0; i + 1 < valid_profile_counter; ++i) {
-            const double duration = valid_profiles[i].t_sum.back();
-            const double tolerance = rel_tolerance * std::max(1.0, std::abs(duration));
-            for (size_t j = i + 1; j < valid_profile_counter; ) {
-                if (std::abs(valid_profiles[j].t_sum.back() - duration) <= tolerance) {
-                    remove_profile<N>(valid_profiles, valid_profile_counter, j);
-                } else {
-                    ++j;
-                }
-            }
-        }
-    }
-
 public:
     struct Interval {
         double left, right; // [s]
@@ -221,18 +169,22 @@ public:
     //! the common case -- has already written it where the block wants it, and
     //! the copy falls away.
     Profile p_min;
-    static constexpr size_t number_of_candidate_slots {5};
+    // Capacity for the widest Step1 search: velocity's third-order search
+    // finds up to 12 candidates (6 feeding the block structure, 6 competing
+    // for the minimum only) plus one scratch slot. Narrower searches bound
+    // themselves through their `valid_profiles_end`; the block structure
+    // itself never consumes more than p_min plus five candidates.
+    static constexpr size_t number_of_candidate_slots {12};
     std::array<Profile, number_of_candidate_slots> candidates; // &candidates[0] == &p_min + 1
 
     double t_min; // [s]
 
-    // Bug-surface overlay (orthogonal to live-slot): blocked intervals are
-    // derived from one search's candidate landscape. When a later family
-    // lowers t_min below that landscape (velocity interface's extended
-    // families), the intervals' "no solution here" claims no longer hold
-    // below the legacy minimum -- the new families serve durations there
-    // through Step 2. Sync therefore ignores the intervals below this bound.
-    // Lowest() keeps them fully valid. Retained per hybrid decision above.
+    // Blocked intervals are derived from the legacy families' candidate
+    // landscape. Velocity's extended families may lower t_min below that
+    // landscape; their durations there are served through Step 2, so the
+    // intervals' "no solution here" claims no longer hold below the legacy
+    // minimum. Sync therefore ignores the intervals below this bound.
+    // Lowest() keeps them fully valid.
     double intervals_lower_bound {std::numeric_limits<double>::lowest()};
 
     // Max. 2 intervals can be blocked: called a and b with corresponding profiles, order does not matter
@@ -344,66 +296,6 @@ public:
 
         return false;
 
-    }
-
-    // Legacy array overload for velocity extended-family path (13 slots).
-    // Retained alongside live-slot calculate_block above so that
-    // velocity_third_step1.cpp keeps compiling. Uses same relative-tolerance
-    // duplicate merging and interval logic as bug-surface, but delegates
-    // duplicate handling to the templated helper above.
-    template<size_t N, bool numerical_robust = true>
-    static bool calculate_block(Block& block, std::array<Profile, N>& valid_profiles, size_t valid_profile_counter) {
-        remove_duplicate_profiles<N>(valid_profiles, valid_profile_counter);
-        merge_closest_until_odd<N>(valid_profiles, valid_profile_counter);
-
-        if (valid_profile_counter == 1) {
-            block.set_min_profile(valid_profiles[0]);
-            return true;
-
-        } else if (valid_profile_counter == 2) {
-            if constexpr (numerical_robust) {
-                const size_t idx_min = (valid_profiles[0].t_sum.back() < valid_profiles[1].t_sum.back()) ? 0 : 1;
-                const size_t idx_else_1 = (idx_min + 1) % 2;
-
-                block.set_min_profile(valid_profiles[idx_min]);
-                block.a = Interval(valid_profiles[idx_min], valid_profiles[idx_else_1]);
-                return true;
-            }
-
-        } else if (valid_profile_counter % 2 == 0) {
-            return false;
-        }
-
-        // Find index of fastest profile
-        const auto idx_min_it = std::min_element(valid_profiles.cbegin(), valid_profiles.cbegin() + valid_profile_counter, [](const Profile& a, const Profile& b) { return a.t_sum.back() < b.t_sum.back(); });
-        const size_t idx_min = std::distance(valid_profiles.cbegin(), idx_min_it);
-
-        block.set_min_profile(valid_profiles[idx_min]);
-
-        if (valid_profile_counter == 3) {
-            const size_t idx_else_1 = (idx_min + 1) % 3;
-            const size_t idx_else_2 = (idx_min + 2) % 3;
-
-            block.a = Interval(valid_profiles[idx_else_1], valid_profiles[idx_else_2]);
-            return true;
-
-        } else if (valid_profile_counter == 5) {
-            const size_t idx_else_1 = (idx_min + 1) % 5;
-            const size_t idx_else_2 = (idx_min + 2) % 5;
-            const size_t idx_else_3 = (idx_min + 3) % 5;
-            const size_t idx_else_4 = (idx_min + 4) % 5;
-
-            if (valid_profiles[idx_else_1].direction == valid_profiles[idx_else_2].direction) {
-                block.a = Interval(valid_profiles[idx_else_1], valid_profiles[idx_else_2]);
-                block.b = Interval(valid_profiles[idx_else_3], valid_profiles[idx_else_4]);
-            } else {
-                block.a = Interval(valid_profiles[idx_else_1], valid_profiles[idx_else_4]);
-                block.b = Interval(valid_profiles[idx_else_2], valid_profiles[idx_else_3]);
-            }
-            return true;
-        }
-
-        return false;
     }
 
     inline bool is_blocked(double t) const {

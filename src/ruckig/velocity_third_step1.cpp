@@ -191,7 +191,8 @@ bool VelocityThirdOrderStep1::get_profile(const Profile& input, Block& block) {
         return false;
     }
 
-    const ProfileIter start = valid_profiles.begin();
+    const ProfileIter start = &block.p_min;
+    valid_profiles_end = start + Block::number_of_candidate_slots + 1;
     ProfileIter profile = start;
     profile->set_boundary(input);
 
@@ -248,18 +249,17 @@ return_block:
     bool have_extended_best = false;
     size_t extended_best = 0;
     for (size_t i = legacy_count; i < total_count; ++i) {
-        if (!have_extended_best || valid_profiles[i].t_sum.back() < valid_profiles[extended_best].t_sum.back()) {
+        if (!have_extended_best || start[i].t_sum.back() < start[extended_best].t_sum.back()) {
             have_extended_best = true;
             extended_best = i;
         }
     }
-
-    if (legacy_count > 0 && Block::calculate_block(block, valid_profiles, legacy_count)) {
-        if (have_extended_best && valid_profiles[extended_best].t_sum.back() + valid_profiles[extended_best].brake.duration + valid_profiles[extended_best].accel.duration < block.t_min) {
+    if (legacy_count > 0 && Block::calculate_block(block, legacy_count, input)) {
+        if (have_extended_best && start[extended_best].t_sum.back() + start[extended_best].brake.duration + start[extended_best].accel.duration < block.t_min) {
             // The blocked intervals describe the legacy landscape; the
             // extended families serve durations below it through Step 2.
             block.intervals_lower_bound = block.t_min;
-            block.set_min_profile(valid_profiles[extended_best]);
+            block.set_min_profile(start[extended_best]);
         }
         return true;
     }
@@ -269,7 +269,7 @@ return_block:
     {
         size_t best = total_count;
         for (size_t i = 0; i < total_count; ++i) {
-            if (best == total_count || valid_profiles[i].t_sum.back() < valid_profiles[best].t_sum.back()) {
+            if (best == total_count || start[i].t_sum.back() < start[best].t_sum.back()) {
                 best = i;
             }
         }
@@ -277,10 +277,10 @@ return_block:
             return false;
         }
 
-        const Profile fastest = valid_profiles[best];
-    block.set_min_profile(fastest);
-    return true;
-}
+        const Profile fastest = start[best];
+        block.set_min_profile(fastest);
+        return true;
+    }
 }
 
 } // namespace ruckig
