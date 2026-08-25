@@ -161,7 +161,7 @@ public:
     bool validate(bool check_current_state_within_limits = false, bool check_target_state_within_limits = true) const {
         for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
             const double jMax = max_jerk[dof];
-            if (std::isnan(jMax) || jMax < 0.0) {
+            if (!(jMax >= 0.0)) { // A NaN fails both: one comparison does the work of two.
                 if constexpr (throw_validation_error) {
                     throw RuckigError("maximum jerk limit " + std::to_string(jMax) + " of DoF " + std::to_string(dof) + " should be larger than or equal to zero.");
                 }
@@ -169,7 +169,7 @@ public:
             }
 
             const double aMax = max_acceleration[dof];
-            if (std::isnan(aMax) || aMax < 0.0) {
+            if (!(aMax >= 0.0)) {
                 if constexpr (throw_validation_error) {
                     throw RuckigError("maximum acceleration limit " + std::to_string(aMax) + " of DoF " + std::to_string(dof) + " should be larger than or equal to zero.");
                 }
@@ -177,7 +177,7 @@ public:
             }
 
             const double aMin = min_acceleration ? min_acceleration.value()[dof] : -max_acceleration[dof];
-            if (std::isnan(aMin) || aMin > 0.0) {
+            if (!(aMin <= 0.0)) {
                 if constexpr (throw_validation_error) {
                     throw RuckigError("minimum acceleration limit " + std::to_string(aMin) + " of DoF " + std::to_string(dof) + " should be smaller than or equal to zero.");
                 }
@@ -265,7 +265,7 @@ public:
                 }
 
                 const double vMax = max_velocity[dof];
-                if (std::isnan(vMax) || vMax < 0.0) {
+                if (!(vMax >= 0.0)) {
                     if constexpr (throw_validation_error) {
                         throw RuckigError("maximum velocity limit " + std::to_string(vMax) + " of DoF " + std::to_string(dof) + " should be larger than or equal to zero.");
                     }
@@ -273,7 +273,7 @@ public:
                 }
 
                 const double vMin = min_velocity ? min_velocity.value()[dof] : -max_velocity[dof];
-                if (std::isnan(vMin) || vMin > 0.0) {
+                if (!(vMin <= 0.0)) {
                     if constexpr (throw_validation_error) {
                         throw RuckigError("minimum velocity limit " + std::to_string(vMin) + " of DoF " + std::to_string(dof) + " should be smaller than or equal to zero.");
                     }
@@ -339,7 +339,7 @@ public:
                 }
             } else if (control_interface_ == ControlInterface::Velocity) {
                 const double vMax = max_velocity[dof];
-                if (std::isnan(vMax) || vMax < 0.0) {
+                if (!(vMax >= 0.0)) {
                     if constexpr (throw_validation_error) {
                         throw RuckigError("maximum velocity limit " + std::to_string(vMax) + " of DoF " + std::to_string(dof) + " should be larger than or equal to zero.");
                     }
@@ -347,7 +347,7 @@ public:
                 }
 
                 const double vMin = min_velocity ? min_velocity.value()[dof] : -max_velocity[dof];
-                if (std::isnan(vMin) || vMin > 0.0) {
+                if (!(vMin <= 0.0)) {
                     if constexpr (throw_validation_error) {
                         throw RuckigError("minimum velocity limit " + std::to_string(vMin) + " of DoF " + std::to_string(dof) + " should be smaller than or equal to zero.");
                     }
