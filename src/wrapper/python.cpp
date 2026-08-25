@@ -2,6 +2,7 @@
 #include <string>
 
 #include <ruckig/ruckig.hpp>
+#include <ruckig/trackig.hpp>
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/array.h>
@@ -163,6 +164,38 @@ limited by velocity, acceleration, and jerk constraints.";
         .def("calculate", static_cast<Result (RuckigThrow<DynamicDOFs>::*)(const InputParameter<DynamicDOFs>&, Trajectory<DynamicDOFs>&)>(&RuckigThrow<DynamicDOFs>::calculate), "input"_a, "trajectory"_a)
         .def("calculate", static_cast<Result (RuckigThrow<DynamicDOFs>::*)(const InputParameter<DynamicDOFs>&, Trajectory<DynamicDOFs>&, bool&)>(&RuckigThrow<DynamicDOFs>::calculate), "input"_a, "trajectory"_a, "was_interrupted"_a)
         .def("update", static_cast<Result (RuckigThrow<DynamicDOFs>::*)(const InputParameter<DynamicDOFs>&, OutputParameter<DynamicDOFs>&)>(&RuckigThrow<DynamicDOFs>::update), "input"_a, "output"_a);
+
+    nb::class_<TargetState<DynamicDOFs>>(m, "TargetState")
+        .def(nb::init<size_t>(), "dofs"_a)
+        .def_ro("degrees_of_freedom", &TargetState<DynamicDOFs>::degrees_of_freedom)
+        .def_rw("position", &TargetState<DynamicDOFs>::position)
+        .def_rw("velocity", &TargetState<DynamicDOFs>::velocity)
+        .def_rw("acceleration", &TargetState<DynamicDOFs>::acceleration);
+
+    nb::class_<TrackigThrow<DynamicDOFs>>(m, "Trackig")
+        .def(nb::init<size_t, double>(), "dofs"_a, "delta_time"_a)
+        .def_ro("degrees_of_freedom", &TrackigThrow<DynamicDOFs>::degrees_of_freedom)
+        .def_rw("delta_time", &TrackigThrow<DynamicDOFs>::delta_time)
+        .def_rw("target_filter_time_constant", &TrackigThrow<DynamicDOFs>::target_filter_time_constant)
+        .def_rw("look_ahead_cycles", &TrackigThrow<DynamicDOFs>::look_ahead_cycles)
+        .def_prop_ro("last_solved_input", &TrackigThrow<DynamicDOFs>::last_solved_input)
+        .def_prop_ro("last_calculation_result", &TrackigThrow<DynamicDOFs>::last_calculation_result)
+        .def_prop_ro("cycles_since_new_calculation", &TrackigThrow<DynamicDOFs>::cycles_since_new_calculation)
+        .def("reset", &TrackigThrow<DynamicDOFs>::reset)
+        .def("update", &TrackigThrow<DynamicDOFs>::update, "target"_a, "input"_a, "output"_a)
+        .def("calculate_trajectory", [](TrackigThrow<DynamicDOFs>& self, const nb::list& target_states_py, const InputParameter<DynamicDOFs>& input) {
+            std::vector<TargetState<DynamicDOFs>> targets;
+            targets.reserve(target_states_py.size());
+            for (size_t k = 0; k < target_states_py.size(); ++k) {
+                targets.push_back(nb::cast<const TargetState<DynamicDOFs>&>(target_states_py[k]));
+            }
+            auto states = self.calculate_trajectory(targets, input);
+            nb::list result;
+            for (auto& state : states) {
+                result.append(state);
+            }
+            return result;
+        }, "target_states"_a, "input"_a);
 
     nb::class_<BrakeProfile>(m, "BrakeProfile")
         .def_ro("duration", &BrakeProfile::duration)
