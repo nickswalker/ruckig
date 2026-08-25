@@ -30,6 +30,25 @@ private:
     constexpr static double eps {std::numeric_limits<double>::epsilon()};
     constexpr static bool return_error_at_maximal_duration {true};
 
+    //! Is a synchronization time the duration of a profile Step 1 already built?
+    //!
+    //! The tolerance has to be relative. `2*eps` alone is half a ULP of 1.0, so
+    //! for a trajectory lasting 100 s it is thirty times finer than one ULP of
+    //! the duration itself and the test can never fire: Step 2 was then asked
+    //! for a duration a couple of ULP away from the only one that has a
+    //! solution, which is the worst-conditioned request that can be made of it,
+    //! and it declined problems whose answer Step 1 was already holding. The
+    //! relative term is the tolerance `Block` uses to merge profiles by duration.
+    //!
+    //! Scaling by the synchronization time alone is enough, and it is never
+    //! negative: where the test can pass the two durations agree to within the
+    //! tolerance and so share a scale, and where they do not the test fails
+    //! whichever of the two it is scaled by.
+    static inline bool is_extremal_duration(double t_profile, double t_extremal) {
+        constexpr double rel_tolerance {256 * std::numeric_limits<double>::epsilon()};
+        return std::abs(t_profile - t_extremal) <= 2*eps + rel_tolerance * t_profile;
+    }
+
     Vector<double> new_phase_control, pd; // For phase synchronization
     StandardVectorIntervals<double> possible_t_syncs;
     StandardVectorIntervals<size_t> idx;
@@ -539,14 +558,13 @@ public:
             }
 
             // Check if the final time corresponds to an extremal profile calculated in step 1
-            // Use 2*eps because of numerical robustness in duration discretization
-            if (std::abs(t_profile - blocks[dof].t_min) < 2*eps) {
+            if (is_extremal_duration(t_profile, blocks[dof].t_min)) {
                 p = blocks[dof].p_min;
                 continue;
-            } else if (blocks[dof].a && std::abs(t_profile - blocks[dof].a->right) < 2*eps) {
+            } else if (blocks[dof].a && is_extremal_duration(t_profile, blocks[dof].a->right)) {
                 p = blocks[dof].a->profile;
                 continue;
-            } else if (blocks[dof].b && std::abs(t_profile - blocks[dof].b->right) < 2*eps) {
+            } else if (blocks[dof].b && is_extremal_duration(t_profile, blocks[dof].b->right)) {
                 p = blocks[dof].b->profile;
                 continue;
             }
