@@ -408,6 +408,93 @@ TEST_CASE("[target] continue_calculation completes the solve") {
     CHECK(continued.get_duration() == doctest::Approx(direct.get_duration()));
 }
 
+// ---- Regressions for the tracking-clamp findings (/tmp/break-fork/tracking/FINDINGS.md, T2/T3) ----
+
+TEST_CASE("[tracking] wall-pinned inbound target degrades gracefully") {
+    // A tracked signal sitting exactly at a workspace wall with an
+    // inbound-pointing velocity can never be approached from inside the
+    // bounds, and the certificate bisection degenerates when the remaining
+    // budget is exactly zero. The clamp used to pass such targets through
+    // unchanged and update() died with ErrorPositionalLimits on cycle 0.
+    // Case B: target pinned at max_position with negative velocity.
+    {
+        Trackig<0> otg(1, 0.0089215170159566825);
+        InputParameter<0> in(1);
+        OutputParameter<0> out(1);
+        TargetState<0> tgt(1);
+        in.max_velocity = {4.7272518193934481};
+        in.max_acceleration = {52.553835190083376};
+        in.max_jerk = {3005.1618081833822};
+        in.min_position = {-1.0};
+        in.max_position = {1.0};
+        tgt.position = {1.0};
+        tgt.velocity = {-4.558245291769162};
+        tgt.acceleration = {37.397102783225137};
+
+        const Result res = otg.update(tgt, in, out);
+        const bool delivered = (res == Result::Working) || (res == Result::Finished);
+        REQUIRE(delivered);
+        CHECK(out.new_position[0] <= 1.0 + 1e-6);
+        CHECK(out.new_position[0] >= -1.0 - 1e-6);
+        CHECK(out.new_velocity[0] >= -4.7272518193934481 - 1e-9);
+        CHECK(out.new_velocity[0] <= 4.7272518193934481 + 1e-9);
+    }
+    // Case C: mirrored flavor pinned at min_position with positive velocity,
+    // through the enabled low-pass filter (first cycle seeds the filter with
+    // the raw signal).
+    {
+        Trackig<0> otg(1, 0.0089215170159566825);
+        otg.target_filter_time_constant = 0.02;
+        InputParameter<0> in(1);
+        OutputParameter<0> out(1);
+        TargetState<0> tgt(1);
+        in.max_velocity = {5.5121368603413297};
+        in.max_acceleration = {88.081301394928218};
+        in.max_jerk = {4335.2958782984315};
+        in.min_position = {-1.0};
+        in.max_position = {1.0};
+        tgt.position = {-1.0};
+        tgt.velocity = {0.53567142594630823};
+        tgt.acceleration = {-12.416967937181425};
+
+        const Result res = otg.update(tgt, in, out);
+        const bool delivered = (res == Result::Working) || (res == Result::Finished);
+        REQUIRE(delivered);
+        CHECK(out.new_position[0] <= 1.0 + 1e-6);
+        CHECK(out.new_position[0] >= -1.0 - 1e-6);
+    }
+}
+
+TEST_CASE("[tracking] kinematic clamp keeps target inside the velocity box") {
+    // For |target_accel| > sqrt(2 * jmax * (vmax - vmin)) the
+    // inevitable-exceedance guard itself demanded an out-of-box vf (here
+    // -2.331 against vmax = 2.042): every cycle refused, and the offline
+    // batch silently stopped early. The clamped target must satisfy the
+    // solver's certificate instead.
+    Trackig<0> otg(1, 0.0043888072838151587);
+    InputParameter<0> in(1);
+    OutputParameter<0> out(1);
+    TargetState<0> tgt(1);
+    in.max_velocity = {2.0421445133478144};
+    in.max_acceleration = {77.374806777320913};
+    in.max_jerk = {653.40808300194283};
+    in.current_position = {0.66426992508531324};
+    in.current_velocity = {-1.8329288660282443};
+    in.current_acceleration = {-71.161847478968255};
+    tgt.position = {0.82993963691450112};
+    tgt.velocity = {2.1881628630516468};
+    tgt.acceleration = {-75.597250522347508};
+
+    const Result res = otg.update(tgt, in, out);
+    const bool delivered = (res == Result::Working) || (res == Result::Finished);
+    REQUIRE(delivered);
+
+    const auto& solved = otg.last_solved_input();
+    CHECK(solved.target_velocity[0] >= -2.0421445133478144 - 1e-9);
+    CHECK(solved.target_velocity[0] <= 2.0421445133478144 + 1e-9);
+    CHECK(std::abs(solved.target_acceleration[0]) <= 77.374806777320913 + 1e-9);
+}
+
 int main(int argc, char** argv) {
     doctest::Context context(argc, argv);
     return context.run();

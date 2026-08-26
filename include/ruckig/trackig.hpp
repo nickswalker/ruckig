@@ -231,7 +231,16 @@ class Trackig {
             double vf = std::clamp(raw_v, v_min, v_max);
             if (j_max > 0.0 && std::isfinite(j_max)) {
                 // Avoid targets from which the velocity limit would inevitably
-                // be exceeded while the acceleration returns to zero
+                // be exceeded while the acceleration returns to zero. For
+                // large |af| the formulas below themselves demand an
+                // out-of-box vf (|af| beyond sqrt(2 * j_max * (v_max - v_min)));
+                // shrink af to the largest value whose floor stays inside
+                // the velocity box, mirroring how the wall branch shrinks
+                // af before vf.
+                const double a_reach = std::sqrt(std::max(0.0, 2.0 * j_max * (v_max - v_min)));
+                if (std::abs(af) > a_reach) {
+                    af = std::copysign(a_reach, af);
+                }
                 if (af < 0.0) {
                     vf = std::min(vf, v_max - af * af / (2.0 * j_max));
                 }
@@ -250,6 +259,18 @@ class Trackig {
 
             if ((std::isfinite(p_max) || std::isfinite(p_min)) && interface == ControlInterface::Position) {
                 pf = std::clamp(pf, p_min, p_max);
+
+                // Reachability: an end state AT a wall with velocity
+                // pointing back into the workspace cannot be approached
+                // from inside the bounds (arriving at p_max with v < 0
+                // requires passing above p_max). Zero the inbound
+                // component so a compliant end state exists at all.
+                if (pf >= p_max && vf < 0.0) {
+                    vf = 0.0;
+                }
+                if (pf <= p_min && vf > 0.0) {
+                    vf = 0.0;
+                }
 
                 // Directional wall caps: bound the velocity by the stop
                 // budget of the wall the motion is heading toward. A
@@ -317,6 +338,40 @@ class Trackig {
                         if (stop_down(mid) <= d_down) { hi = mid; } else { lo = mid; }
                     }
                     vf = hi;
+                }
+
+                // Park fallback (mirrors sanitize_current_state): the
+                // bisections above converge for every positive budget,
+                // but when a wall leaves a numerically zero one they
+                // degenerate and return the infeasible input value.
+                // Nothing but a full park satisfies the certificate
+                // there -- prefer parking over feeding the solver a
+                // guaranteed refusal.
+                if (stop_up(vf) > d_up || stop_down(vf) > d_down) {
+                    vf = 0.0;
+                    af = 0.0;
+                }
+
+                // Velocity-inevitability coupling (the certificate the
+                // solver validates up front): an end acceleration pointing
+                // out of the velocity box demands headroom in vf itself,
+                // since the jerk bound limits how fast that acceleration
+                // can be undone (af < 0 needs vf + af^2/(2j) <= v_max;
+                // af > 0 needs vf - af^2/(2j) >= v_min). The kinematic
+                // clamp pairs vf/af accordingly, but the wall projection
+                // above moves vf afterwards -- zeroing an inbound velocity
+                // at a wall, capping it by the stop budget -- which can
+                // break the pairing. Shrink af until it holds again;
+                // smaller |af| only shortens the stop travel, so the
+                // position checks above keep passing.
+                if (j_max > 0.0 && std::isfinite(j_max)) {
+                    const double j2 = 2.0 * j_max;
+                    if (af < 0.0 && vf + af * af / j2 > v_max) {
+                        af = -std::sqrt(std::max(0.0, j2 * std::max(0.0, v_max - vf)));
+                    }
+                    if (af > 0.0 && vf - af * af / j2 < v_min) {
+                        af = std::sqrt(std::max(0.0, j2 * std::max(0.0, vf - v_min)));
+                    }
                 }
             }
 
