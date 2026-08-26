@@ -14,16 +14,18 @@
 //! (dv/dt = -g), any trajectory reaching a descending target (af < 0) passes
 //! through an interior instant whose velocity is at least
 //! vf + (af^2 - M^2) / (2*jMax):
-//!   - M = 0 when a0 > 0: an acceleration zero-crossing is then forced by
-//!     continuity, and after the last crossing the fastest possible descent
-//!     into (af < 0) costs af^2 / (2*jMax);
-//!   - otherwise a stays non-positive; at its last maximum m the remaining
-//!     descent costs (af^2 - m^2) / (2*jMax), weakest at
-//!     m = max(a0, af).
+//!   - M = 0 when an acceleration zero-crossing before that instant is
+//!     *guaranteed*: by the sign pattern of the accelerations (a0 > 0, IVT),
+//!     or by the velocity change (vf > v0 means velocity rose somewhere, so a
+//!     was positive somewhere, and ending at af < 0 forces a last downward
+//!     crossing whose trailing stretch sits under the bound);
+//!   - otherwise a stays one-signed; at its last extremum m the remaining
+//!     descent costs (af^2 - m^2) / (2*jMax), weakest at the endpoint
+//!     acceleration closest to zero.
 //! When the forced value leaves the box, no admissible trajectory exists
 //! (#213-body: 4 + (9-1)/6 = 5.33 > vMax = 5). The mirrored rules cover
-//! ascending targets and the start state (via time reversal, which negates
-//! accelerations and swaps the roles of the endpoints).
+//! ascending targets and, via time reversal, the start state (reversal
+//! negates accelerations and swaps the endpoint roles).
 //!
 //! All rules are gated on both endpoint states lying fully inside the
 //! kinematic box -- velocity *and* acceleration. Entry latching keys on the
@@ -36,6 +38,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 
 namespace ruckig::infeasibility {
@@ -103,21 +106,22 @@ inline Certificate evaluate_velocity_start(double v0, double a0, double vf, doub
     }
 
     // Time-reversed last-ascent: reversal negates accelerations and swaps
-    // the endpoint roles. Full strength (M = 0) exactly when the opposite
-    // endpoint's acceleration sign forces a zero-crossing of a; otherwise
-    // the never-crossing maximum m can be held only up to the endpoint
-    // acceleration closest to zero, which weakens the bound accordingly.
-    // Note the asymmetry between the two directions -- reversal flips which
-    // endpoint supplies the reduction.
+    // the endpoint roles, so the crossing guarantee reads off (af, v0 - vf)
+    // instead of (a0, vf - v0), and the never-crossing reduction is supplied
+    // by whichever endpoint acceleration is closest to zero. Note the
+    // asymmetry between the two directions -- reversal flips which endpoint
+    // supplies the reduction.
     if (a0 > 0.0) {
-        const double M = (af < 0.0) ? 0.0 : std::min(std::abs(af), a0);
+        const bool crossing_forced = (af < 0.0) || (vf < v0);
+        const double M = crossing_forced ? 0.0 : std::min(std::abs(af), a0);
         const double bound = v0 + (a0 * a0 - M * M) / (2.0 * jMax);
         if (bound > box.v_max + kSlack) {
             return {Kind::StartUpwardAscent, bound, box.v_max};
         }
     }
     if (a0 < 0.0) {
-        const double M = (af > 0.0) ? 0.0 : std::max(std::abs(af), -a0);
+        const bool crossing_forced = (af > 0.0) || (vf > v0);
+        const double M = crossing_forced ? 0.0 : std::max(std::abs(af), -a0);
         const double bound = v0 - (a0 * a0 - M * M) / (2.0 * jMax);
         if (bound < box.v_min - kSlack) {
             return {Kind::StartDownwardAscent, bound, box.v_min};
@@ -135,14 +139,16 @@ inline Certificate evaluate_velocity_target(double v0, double a0, double vf, dou
     }
 
     if (af < 0.0) {
-        const double M = (a0 > 0.0) ? 0.0 : std::max(a0, af);
+        const bool crossing_forced = (a0 > 0.0) || (vf > v0);
+        const double M = crossing_forced ? 0.0 : std::max(a0, af);
         const double bound = vf + (af * af - M * M) / (2.0 * jMax);
         if (bound > box.v_max + kSlack) {
             return {Kind::TargetUpwardAscent, bound, box.v_max};
         }
     }
     if (af > 0.0) {
-        const double M = (a0 < 0.0) ? 0.0 : std::min(a0, af);
+        const bool crossing_forced = (a0 < 0.0) || (vf < v0);
+        const double M = crossing_forced ? 0.0 : std::min(a0, af);
         const double bound = vf - (af * af - M * M) / (2.0 * jMax);
         if (bound < box.v_min - kSlack) {
             return {Kind::TargetDownwardAscent, bound, box.v_min};
@@ -163,9 +169,11 @@ inline Certificate evaluate_velocity(double v0, double a0, double vf, double af,
 
 inline const char* kind_name(Kind kind) {
     switch (kind) {
-        case Kind::StartUpwardAscent: return "start-upward-ascent";
         case Kind::StartUpwardDoom: return "start-upward-doom";
         case Kind::StartDownwardDoom: return "start-downward-doom";
+        case Kind::StartUpwardAscent: return "start-upward-ascent";
+        case Kind::StartDownwardAscent: return "start-downward-ascent";
+        case Kind::TargetUpwardAscent: return "target-upward-ascent";
         case Kind::TargetDownwardAscent: return "target-downward-ascent";
         default: return "none";
     }
