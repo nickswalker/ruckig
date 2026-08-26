@@ -287,6 +287,15 @@ plus seed refinement under progressively longer time bounds. Findings:
   boundary-aware entry-envelope feasibility analysis, not broader endpoint
   bounds.
 
+Full-scale envelope-only measurement over the same nominal 14k distribution
+(seeds 42/6000, 43/4000, 44/4000; `OPEN_SKIP_DEEP=1 OPEN_ENVELOPE=1
+ENVELOPE_SAMPLES=100`) produced **zero envelope witnesses**. That diagnostic
+mode reported 144, 120, and 123 open candidates per seed; because its
+candidate-generation path is separate from the main classification sweep,
+those counts are not used to reclassify the main 449 residue. The only valid
+conclusion is negative: this sampled prefix/replan probe has not found an
+additional witness or a certificate-safe envelope subset.
+
 Post-investigation disposition (seeds 42/6000, 43/4000, 44/4000): clean
 5425, violated 0, missed 413 (brake domain), suboptimal 692, unverified 22,
 rejected 6451 (1294 certificate-backed), both-miss 997 (548 certified /

@@ -193,11 +193,14 @@ are now covered by the one-signed transition certificate.
 The sampled first-entry envelope probe (`OPEN_ENVELOPE=1`) adds held-outside
 recovery, jerk-to-boundary, and velocity-to-boundary prefixes, then replans
 from a numerically refined first full-box entry state and validates the
-concatenated trajectory. It produced no new witnesses in the bounded sample
-and could not recover a known witness from an exact boundary entry. This
-exposes a numerical knife-edge in reference Step 1, not a certificate: the
-next safe lever is boundary-aware/interval entry-envelope analysis, rather
-than broader endpoint bounds. The 449 residue remains explicitly open.
+concatenated trajectory. Full-scale envelope-only runs with
+`OPEN_SKIP_DEEP=1 ENVELOPE_SAMPLES=100` produced zero envelope witnesses.
+The diagnostic path reported no additional witness even when run with
+eight-segment deep-search settings. It also could not recover a known
+six-segment witness from an exact boundary entry. This exposes a numerical
+knife-edge in reference Step 1, not a certificate: the next safe lever is
+boundary-aware/interval entry-envelope analysis, rather than broader endpoint
+bounds. The 449 residue remains explicitly open.
 
 ## Third Resolution (landed 2026-08-25): refusals with certificates
 
