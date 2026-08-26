@@ -5,6 +5,7 @@
 // this fork's headers; numerical behavior is unchanged.
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -1014,10 +1015,23 @@ class LocalWaypointsCalculator {
         }
 
         // --- Intermediate trajectory (paper §III-C). For small dt, both
-        // upper and lower are in their first jerk phase, and the kinematic
-        // state is polynomial in the applied jerk. A convex combination of
-        // upper's and lower's first-phase jerks produces the convex
-        // combination of their Δt-sampled arc-lengths — precisely s_desired.
+        // upper and lower are usually in their first jerk phase, and the
+        // kinematic state is polynomial in the applied jerk. A convex
+        // combination of upper's and lower's first-phase jerks produces the
+        // convex combination of their Δt-sampled arc-lengths — precisely
+        // s_desired — so the mixed single-phase step tracks u_ref tightly.
+        //
+        // Every candidate step is VERIFIED before it may be stored: the
+        // concatenated reconstruction is exactly these per-step prefixes, so
+        // each one must keep velocity/acceleration inside the kinematic box
+        // (endpoints plus interior extrema) and |j| <= j_max. Near a limit
+        // the box can only be honored with |j| > j_max; rather than violate
+        // the jerk limit, the step then degrades to a genuine Ruckig solve
+        // prefix from the current state — which naturally brakes back into
+        // the feasible tube; the u_ref refinement absorbs the resulting lag.
+        // Ceilings are "non-worsening": a step may never push the state
+        // further outside a limit than the incoming state already is.
+        const double dt = dt_goal;
         auto first_phase_jerk = [](const Profile& pf) {
             if (pf.brake.duration > 0.0) {
                 for (size_t i = 0; i < 2; ++i) {
@@ -1032,12 +1046,6 @@ class LocalWaypointsCalculator {
         const double j_u0 = first_phase_jerk(upper.profile);
         const double j_l0 = first_phase_jerk(lower.profile);
         const double j_mix_raw = (1.0 - m) * j_l0 + m * j_u0;
-        // Box-constrain the mixed jerk so the composed step respects both the
-        // acceleration and the velocity limits. Without it, fp dust in the arc
-        // lengths of nearly-coincident upper/lower trajectories can flip m
-        // across its clamp, and even valid candidates let the state creep past
-        // a limit by up to amax*dt (acceleration) or amax*dt^2/2 (velocity)
-        // per step while tracking an aggressive u_ref.
         const double dt2 = dt_goal * dt_goal;
         const double j_from_a_lo = (std::min(lim.amin, lim.amax) - a_in) / dt_goal;
         const double j_from_a_hi = (std::max(lim.amin, lim.amax) - a_in) / dt_goal;
@@ -1047,44 +1055,203 @@ class LocalWaypointsCalculator {
         const double j_max = std::min(j_from_a_hi, j_from_v_hi);
         const double j_mix = std::clamp(j_mix_raw, std::min(j_min, j_max), std::max(j_min, j_max));
 
-        const double dt = dt_goal;
-        p = p_in + v_in * dt + 0.5 * a_in * dt * dt
-            + (j_mix * dt * dt * dt) / 6.0;
-        v = v_in + a_in * dt + 0.5 * j_mix * dt * dt;
-        a = a_in + j_mix * dt;
+        const double v_cap_hi = std::max(lim.vmax, v_in);
+        const double v_cap_lo = std::min(lim.vmin, v_in);
+        const double a_cap_hi = std::max(lim.amax, a_in);
+        const double a_cap_lo = std::min(lim.amin, a_in);
+        constexpr double kCapEps = 1e-12;
 
-        // Build a synthetic single-phase profile for reconstruction.
-        Profile mixed_profile;
-        mixed_profile.t.fill(0.0);
-        mixed_profile.j.fill(0.0);
-        mixed_profile.t[0] = dt;
-        mixed_profile.j[0] = j_mix;
-        mixed_profile.p[0] = p_in;
-        mixed_profile.v[0] = v_in;
-        mixed_profile.a[0] = a_in;
-        for (size_t i = 0; i < 7; ++i) {
-            mixed_profile.a[i+1] = mixed_profile.a[i] + mixed_profile.t[i] * mixed_profile.j[i];
-            mixed_profile.v[i+1] = mixed_profile.v[i]
-                + mixed_profile.t[i] * (mixed_profile.a[i]
-                                         + mixed_profile.t[i] * mixed_profile.j[i] / 2.0);
-            mixed_profile.p[i+1] = mixed_profile.p[i]
-                + mixed_profile.t[i] * (mixed_profile.v[i]
-                                         + mixed_profile.t[i] * (mixed_profile.a[i] / 2.0
-                                                                  + mixed_profile.t[i] * mixed_profile.j[i] / 6.0));
+        // Jerk-system feasibility tube (braking curve): from state (v, a)
+        // the velocity limit can only be respected if the acceleration does
+        // not exceed what full opposite jerk can cancel over the remaining
+        // headroom: |a| <= sqrt(2 * j_max * (limit - v)). Steps that would
+        // park ON the ceiling with positive acceleration make every future
+        // step infeasible, so feasibility must be preserved, not just
+        // per-step endpoint compliance. An already-infeasible incoming
+        // state must at least not get worse.
+        const double kTubeSlack = 1e-9 * std::max(
+            {1.0, std::abs(lim.vmax), std::abs(lim.amax)});
+        auto tube_slack_excess = [&](double v, double a) {
+            double excess = 0.0;
+            const double head_hi = lim.vmax - v;
+            if (a > 0.0 || head_hi < 0.0) {
+                excess = std::max(excess,
+                    a - std::sqrt(std::max(0.0, 2.0 * lim.jmax * head_hi)));
+            }
+            const double head_lo = v - lim.vmin;
+            if (a < 0.0 || head_lo < 0.0) {
+                excess = std::max(excess,
+                    -a - std::sqrt(std::max(0.0, 2.0 * lim.jmax * head_lo)));
+            }
+            return excess;
+        };
+        const double tube_slack_in = tube_slack_excess(v_in, a_in);
+        auto state_tube_ok = [&](double v, double a) {
+            return tube_slack_excess(v, a)
+                <= std::max(tube_slack_in, 0.0) + kTubeSlack;
+        };
+
+        auto jerk_step_compliant = [&](double j_step) {
+            if (std::abs(j_step) > lim.jmax * (1.0 + 1e-12)) return false;
+            if (a_in < a_cap_lo - kCapEps || a_in > a_cap_hi + kCapEps) return false;
+            const double a_end = a_in + j_step * dt;
+            if (a_end < a_cap_lo - kCapEps || a_end > a_cap_hi + kCapEps) return false;
+            auto v_at = [&](double t) {
+                return v_in + a_in * t + 0.5 * j_step * t * t;
+            };
+            double v_lo = std::min(v_in, v_at(dt));
+            double v_hi = std::max(v_in, v_at(dt));
+            if (a_in * j_step < 0.0) {
+                const double t_star = -a_in / j_step;
+                if (t_star > 0.0 && t_star < dt) {
+                    const double v_ext = v_at(t_star);
+                    v_lo = std::min(v_lo, v_ext);
+                    v_hi = std::max(v_hi, v_ext);
+                }
+            }
+            if (!(v_hi <= v_cap_hi + kCapEps && v_lo >= v_cap_lo - kCapEps)) return false;
+            return state_tube_ok(v_at(dt), a_end);
+        };
+
+        //! Walk a profile's phases (brake pre-trajectory first) over its full
+        //! duration and check every state stays within the caps.
+        auto profile_prefix_compliant = [&](const Profile& prof) {
+            auto check_phase = [&](double v, double a, double t_p, double j_p) {
+                if (t_p <= 0.0) return true;
+                if (std::abs(j_p) > lim.jmax * (1.0 + 1e-12)) return false;
+                if (v < v_cap_lo - kCapEps || v > v_cap_hi + kCapEps) return false;
+                if (a < a_cap_lo - kCapEps || a > a_cap_hi + kCapEps) return false;
+                const double v_end = v + a * t_p + 0.5 * j_p * t_p * t_p;
+                const double a_end = a + j_p * t_p;
+                if (v_end < v_cap_lo - kCapEps || v_end > v_cap_hi + kCapEps) return false;
+                if (a_end < a_cap_lo - kCapEps || a_end > a_cap_hi + kCapEps) return false;
+                if (!state_tube_ok(v_end, a_end)) return false;
+                if (a * j_p < 0.0 && std::abs(j_p) > 1e-30) {
+                    const double t_star = -a / j_p;
+                    if (t_star > 0.0 && t_star < t_p) {
+                        const double v_ext = v + a * t_star + 0.5 * j_p * t_star * t_star;
+                        if (v_ext < v_cap_lo - kCapEps || v_ext > v_cap_hi + kCapEps) return false;
+                    }
+                }
+                return true;
+            };
+            if (!check_phase(prof.v[0], prof.a[0], 0.0, 0.0)) return false;
+            double t_rem = dt_goal;
+            double v = prof.v[0], a = prof.a[0];
+            for (int pass = 0; pass < 2 && t_rem > 1e-15; ++pass) {
+                if (pass == 0 && prof.brake.duration <= 0.0) continue;
+                const bool brake_pass = (prof.brake.duration > 0.0);
+                const size_t n_phases = brake_pass ? 2 : 7;
+                for (size_t i = 0; i < n_phases && t_rem > 1e-15; ++i) {
+                    const double t_full = brake_pass ? prof.brake.t[i] : prof.t[i];
+                    const double t_i = std::min(t_full, t_rem);
+                    if (t_i <= 0.0) continue;
+                    const double j_i = brake_pass ? prof.brake.j[i] : prof.j[i];
+                    if (!check_phase(v, a, t_i, j_i)) return false;
+                    v += a * t_i + 0.5 * j_i * t_i * t_i;
+                    a += j_i * t_i;
+                    t_rem -= t_i;
+                }
+            }
+            return true;
+        };
+
+        bool stored = false;
+        if (jerk_step_compliant(j_mix)) {
+            p = p_in + v_in * dt + 0.5 * a_in * dt * dt
+                + (j_mix * dt * dt * dt) / 6.0;
+            v = v_in + a_in * dt + 0.5 * j_mix * dt * dt;
+            a = a_in + j_mix * dt;
+
+            // Build a synthetic single-phase profile for reconstruction.
+            Profile mixed_profile;
+            mixed_profile.t.fill(0.0);
+            mixed_profile.j.fill(0.0);
+            mixed_profile.t[0] = dt;
+            mixed_profile.j[0] = j_mix;
+            mixed_profile.p[0] = p_in;
+            mixed_profile.v[0] = v_in;
+            mixed_profile.a[0] = a_in;
+            for (size_t i = 0; i < 7; ++i) {
+                mixed_profile.a[i+1] = mixed_profile.a[i] + mixed_profile.t[i] * mixed_profile.j[i];
+                mixed_profile.v[i+1] = mixed_profile.v[i]
+                    + mixed_profile.t[i] * (mixed_profile.a[i]
+                                             + mixed_profile.t[i] * mixed_profile.j[i] / 2.0);
+                mixed_profile.p[i+1] = mixed_profile.p[i]
+                    + mixed_profile.t[i] * (mixed_profile.v[i]
+                                             + mixed_profile.t[i] * (mixed_profile.a[i] / 2.0
+                                                                      + mixed_profile.t[i] * mixed_profile.j[i] / 6.0));
+            }
+            mixed_profile.t_sum[0] = mixed_profile.t[0];
+            for (size_t i = 1; i < 7; ++i)
+                mixed_profile.t_sum[i] = mixed_profile.t_sum[i-1] + mixed_profile.t[i];
+            mixed_profile.pf = mixed_profile.p[7];
+            mixed_profile.vf = mixed_profile.v[7];
+            mixed_profile.af = mixed_profile.a[7];
+            mixed_profile.brake.duration = 0.0;
+            mixed_profile.brake.t[0] = 0.0; mixed_profile.brake.t[1] = 0.0;
+            mixed_profile.accel.duration = 0.0;
+            mixed_profile.accel.t[0] = 0.0; mixed_profile.accel.t[1] = 0.0;
+
+            out_profile = mixed_profile;
+            out_profile_valid = true;
+            stored = true;
         }
-        mixed_profile.t_sum[0] = mixed_profile.t[0];
-        for (size_t i = 1; i < 7; ++i)
-            mixed_profile.t_sum[i] = mixed_profile.t_sum[i-1] + mixed_profile.t[i];
-        mixed_profile.pf = mixed_profile.p[7];
-        mixed_profile.vf = mixed_profile.v[7];
-        mixed_profile.af = mixed_profile.a[7];
-        mixed_profile.brake.duration = 0.0;
-        mixed_profile.brake.t[0] = 0.0; mixed_profile.brake.t[1] = 0.0;
-        mixed_profile.accel.duration = 0.0;
-        mixed_profile.accel.t[0] = 0.0; mixed_profile.accel.t[1] = 0.0;
 
-        out_profile = mixed_profile;
-        out_profile_valid = true;
+        if (!stored) {
+            // Infeasible corner or non-compliant mix: fall back to a verified
+            // Ruckig solve prefix from the current state.
+            Candidate middle {};
+            if ((solve_1dof(p_in, v_in, a_in, p_end, 0.0, af_upper * m, lim)
+                 && trajectory_stays_on_section(bs_traj, bound_lo, bound_hi, false))
+                || (solve_1dof(p_in, v_in, a_in, p_end, 0.0, 0.0, lim)
+                    && trajectory_stays_on_section(bs_traj, bound_lo, bound_hi, false))) {
+                sample_into(middle);
+            }
+            if (middle.ok && profile_prefix_compliant(middle.profile)) {
+                p = middle.p_dt;
+                v = middle.v_dt;
+                a = middle.a_dt;
+                out_profile = middle.profile;
+                out_profile_valid = true;
+                stored = true;
+            } else if (profile_prefix_compliant(lower.profile)) {
+                p = lower.p_dt;
+                v = lower.v_dt;
+                a = lower.a_dt;
+                out_profile = lower.profile;
+                out_profile_valid = true;
+                stored = true;
+            }
+        }
+
+        if (!stored) {
+            // Nothing compliant could be solved: hold the current state for
+            // this step (zero jerk, constant velocity) so no stored profile
+            // ever pushes the reconstructed motion further past a limit.
+            Profile hold;
+            hold.t.fill(0.0);
+            hold.j.fill(0.0);
+            hold.t[6] = dt;
+            hold.p[0] = p_in;
+            hold.v[0] = v_in;
+            hold.a[0] = a_in;
+            for (size_t i = 0; i < 7; ++i) {
+                hold.a[i+1] = hold.a[i];
+                hold.v[i+1] = hold.v[i];
+                hold.p[i+1] = hold.p[i];
+            }
+            hold.t_sum.fill(0.0);
+            hold.t_sum[6] = dt;
+            hold.pf = p_in; hold.vf = v_in; hold.af = a_in;
+            hold.brake.duration = 0.0;
+            hold.accel.duration = 0.0;
+            p = p_in;
+            v = v_in;
+            a = a_in;
+            out_profile = hold;
+            out_profile_valid = true;
+        }
 
         // Advance section when the upper trajectory completes within dt
         // (and we are tracking at full speed) or the position has reached
@@ -1452,22 +1619,37 @@ class LocalWaypointsCalculator {
         // step by which every enabled moving DoF has reached the waypoint's
         // path coordinate.
         traj.waypoint_times.clear();
+        const double passage_tol = std::max(position_eps, 1e-9 * total_u);
         for (size_t wp = 1; wp + 1 < n_waypoints_; ++wp) {
             const double u_wp = cum_u[wp];
+            bool passed = false;
             size_t step = tracking.n_steps - 1;
             for (size_t k = 0; k < tracking.n_steps; ++k) {
                 bool all_passed = true;
                 for (size_t d = 0; d < degrees_of_freedom; ++d) {
                     if (!input.enabled[d] || dof_paths[d].total_s < position_eps) continue;
-                    if (tracking.u_values[d][k] < u_wp - position_eps) {
+                    if (tracking.u_values[d][k] < u_wp - passage_tol) {
                         all_passed = false;
                         break;
                     }
                 }
                 if (all_passed) {
                     step = k;
+                    passed = true;
                     break;
                 }
+            }
+            if (!passed) {
+                // Never report success while silently skipping a requested
+                // waypoint: the tracked path's closest approach to this
+                // waypoint stayed outside tolerance, so any reported arrival
+                // time would be a lie. Refuse explicitly instead.
+                if constexpr (throw_error) {
+                    throw RuckigError("intermediate waypoint "
+                        + std::to_string(wp - 1)
+                        + " cannot be passed within tolerance.");
+                }
+                return Result::Error;
             }
             traj.waypoint_times.push_back(step * sim_dt);
         }
@@ -1589,12 +1771,24 @@ class LocalWaypointsCalculator {
         size_t dst_offset = 0;
         double time_offset = 0.0;
         dst_offset = append_trajectory_sections(pre_traj, traj, dst_offset, time_offset);
+        const double main_time_offset = time_offset;
         dst_offset = append_trajectory_sections(main_traj, traj, dst_offset, time_offset);
         dst_offset = append_trajectory_sections(post_traj, traj, dst_offset, time_offset);
 
         traj.duration = time_offset;
         for (size_t d = 0; d < degrees_of_freedom; ++d) {
             traj.independent_min_durations[d] = time_offset;
+        }
+
+        // Waypoint arrival times are relative to the start of the main body,
+        // so shift them by the pre-alignment duration instead of dropping
+        // them (which left get_intermediate_durations() empty and destroyed
+        // the public section numbering for any chain planned with nonzero
+        // initial/target v or a).
+        traj.waypoint_times.clear();
+        traj.waypoint_times.reserve(main_traj.waypoint_times.size());
+        for (const double t : main_traj.waypoint_times) {
+            traj.waypoint_times.push_back(main_time_offset + t);
         }
     }
 
@@ -1750,7 +1944,24 @@ class LocalWaypointsCalculator {
             // further sweeps only burn time on chaotic jitter.
             constexpr int max_stalled_iterations {5};
             int stalled = 0;
+            // Soft interrupt budget (interrupt_calculation_duration, us),
+            // mirroring the documented Pro semantics: the signal applies to
+            // the iterative phase only. The first tracking sweep is mandatory
+            // — without it there is no valid trajectory at all — so the total
+            // calculation may exceed the budget by up to one sweep; the
+            // overrun is reported honestly via was_interrupted and the best
+            // valid result found so far is returned.
+            const auto refine_start = std::chrono::steady_clock::now();
+            const bool has_budget = input.interrupt_calculation_duration.has_value();
+            const double budget_s = has_budget
+                ? *input.interrupt_calculation_duration * 1e-6 : 0.0;
             for (int iter = 1; iter < n_tracking_iterations && stalled < max_stalled_iterations; ++iter) {
+                if (has_budget
+                    && std::chrono::duration<double>(
+                           std::chrono::steady_clock::now() - refine_start).count() > budget_s) {
+                    was_interrupted = true;
+                    break;
+                }
                 update_u_ref(u_ref, latest);
                 latest = track(input, u_ref, fast_trajs);
                 if (latest.avg_path_deviation < best.avg_path_deviation * (1.0 - 1e-6)) {
