@@ -188,9 +188,16 @@ seed-42 run confirmed the same result. The remaining 449 opens are
 predominantly entry-latching: 107 were fully in-box before the new rule,
 377 have an out-of-box velocity endpoint, and 86 have an out-of-box
 acceleration endpoint (the categories overlap). The 107 fully in-box cases
-are now covered by the one-signed transition certificate. The 449 residue
-remains open pending a reachable first-full-entry envelope, not silently
-classified as infeasible.
+are now covered by the one-signed transition certificate.
+
+The sampled first-entry envelope probe (`OPEN_ENVELOPE=1`) adds held-outside
+recovery, jerk-to-boundary, and velocity-to-boundary prefixes, then replans
+from a numerically refined first full-box entry state and validates the
+concatenated trajectory. It produced no new witnesses in the bounded sample
+and could not recover a known witness from an exact boundary entry. This
+exposes a numerical knife-edge in reference Step 1, not a certificate: the
+next safe lever is boundary-aware/interval entry-envelope analysis, rather
+than broader endpoint bounds. The 449 residue remains explicitly open.
 
 ## Third Resolution (landed 2026-08-25): refusals with certificates
 

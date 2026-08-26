@@ -275,8 +275,17 @@ plus seed refinement under progressively longer time bounds. Findings:
   out-of-box acceleration endpoint (categories overlap); the residue is
   therefore predominantly entry-latching. An optional eight-segment probe
   added no witness beyond the existing 85, including one full-sample
-  seed-42 run. Next lever: characterize the reachable first-full-entry state
-  envelope, then apply the in-box necessary conditions over that envelope.
+  seed-42 run. The sampled first-entry envelope probe (`OPEN_ENVELOPE=1`)
+  adds held-outside recovery, jerk-to-boundary, and velocity-to-boundary
+  prefixes, then replans from the numerically refined first full-box entry
+  state and validates the concatenated trajectory. It produced no new
+  witnesses in the bounded sample and could not recover a known witness from
+  an exact boundary entry, exposing the remaining numerical knife-edge:
+  reference Step 1 needs a boundary-robust entry-state treatment before an
+  envelope can support certificates. No infeasibility labels are emitted by
+  this probe. The next certificate-safe lever is therefore an interval/
+  boundary-aware entry-envelope feasibility analysis, not broader endpoint
+  bounds.
 
 Post-investigation disposition (seeds 42/6000, 43/4000, 44/4000): clean
 5425, violated 0, missed 413 (brake domain), suboptimal 692, unverified 22,
