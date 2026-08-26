@@ -55,7 +55,7 @@ using oracle::Violation;
 namespace {
 
 constexpr double kOptSlack = 1.02;   // 2% tolerance on duration comparison
-constexpr int kPatternMaxLen = 4;
+constexpr int kPatternMaxLen = 6;
 constexpr int kGridPoints = 48;      // per free dimension
 constexpr int kTopSeeds = 8;         // grid hits refined per input
 
@@ -278,7 +278,7 @@ static void solve_trailing(const double jerks[], int len,
 struct Seed {
     double jerks[kPatternMaxLen];
     int len;
-    double tfree[2];
+    double tfree[kPatternMaxLen];
 };
 
 struct SearchCtx {
@@ -286,6 +286,7 @@ struct SearchCtx {
     double v0, a0, vf, af;
     double da, dv;
     double tb;
+    std::mt19937* rng = nullptr;  // randomized sampling for deep patterns
 
     Traj best;
     double best_duration = std::numeric_limits<double>::infinity();
@@ -346,6 +347,33 @@ static bool solve_pattern(const double jerks[], int len, SearchCtx& ctx) {
     }
 
     const int free_n = len - 2;
+    if (free_n > 2) {
+        // Deep patterns (len 5-6): the exhaustive grid is exponential in
+        // the free dimensions, so sample leading-duration vectors at
+        // random and let seed refinement do the local work. Only reached
+        // from deep_best (reference_best stays exhaustive).
+        std::uniform_real_distribution<double> unit(0.0, 1.0);
+        const char* env_samples = std::getenv("DEEP_SAMPLES");
+        const int samples = env_samples ? std::atoi(env_samples)
+            : ((free_n == 3) ? 4000 : 8000);
+        for (int si = 0; si < samples; ++si) {
+            double tfree[kPatternMaxLen] = {0.0};
+            if (si > 0) {
+                for (int k = 0; k < free_n; ++k) tfree[k] = ctx.tb * unit(*ctx.rng);
+            }
+            std::vector<Cand> cands;
+            solve_trailing(jerks, len, ctx.a0, da, dv, tfree, ctx.tb, cands);
+            for (const Cand& c : cands) {
+                double t[kPatternMaxLen];
+                for (int k = 0; k < free_n; ++k) t[k] = tfree[k];
+                t[len - 2] = std::max(c.u, 0.0);
+                t[len - 1] = std::max(c.w, 0.0);
+                accept_candidate(ctx, jerks, len, t);
+            }
+        }
+        return ctx.found;
+    }
+
     long grids = 1;
     for (int k = 0; k < free_n; ++k) grids *= kGridPoints;
     std::vector<Cand> cands;
@@ -373,6 +401,8 @@ static bool solve_pattern(const double jerks[], int len, SearchCtx& ctx) {
 // re-solved exactly at every trial, so each evaluation is a full candidate.
 static void refine_seed(SearchCtx& ctx, const Seed& s) {
     const int free_n = s.len - 2;
+    double cur[kPatternMaxLen];
+    for (int k = 0; k < free_n; ++k) cur[k] = s.tfree[k];
     auto attempt = [&](const double tf[]) {
         std::vector<Cand> cands;
         solve_trailing(s.jerks, s.len, ctx.a0, ctx.da, ctx.dv, tf, ctx.tb, cands);
@@ -397,7 +427,6 @@ static void refine_seed(SearchCtx& ctx, const Seed& s) {
         return best_here;
     };
 
-    double cur[2] = {s.tfree[0], s.tfree[1]};
     double cur_tot = attempt(cur);
     if (!std::isfinite(cur_tot)) return;
     double step = ctx.tb / kGridPoints;
@@ -405,15 +434,15 @@ static void refine_seed(SearchCtx& ctx, const Seed& s) {
         bool improved = false;
         for (int d = 0; d < free_n && !improved; ++d) {
             for (int sgn = 0; sgn < 2 && !improved; ++sgn) {
-                double trial[2] = {cur[0], cur[1]};
+                double trial[kPatternMaxLen];
+                std::copy(cur, cur + free_n, trial);
                 trial[d] += (sgn == 0) ? step : -step;
                 trial[d] = std::clamp(trial[d], 0.0, ctx.tb);
                 if (trial[d] == cur[d]) continue;
                 const double tot = attempt(trial);
                 if (tot < cur_tot - 1e-12 * std::max(1.0, cur_tot)) {
                     cur_tot = tot;
-                    cur[0] = trial[0];
-                    cur[1] = trial[1];
+                    std::copy(trial, trial + free_n, cur);
                     improved = true;
                 }
             }
@@ -421,6 +450,7 @@ static void refine_seed(SearchCtx& ctx, const Seed& s) {
         if (!improved) step *= 0.5;
     }
 }
+
 
 // Enumerate patterns and return the best (minimum-total-time) valid
 // trajectory. Returns false when no valid candidate was found.
@@ -437,6 +467,72 @@ bool reference_best(const RefProblem& pr, double v0, double a0, double vf, doubl
         ctx.v0 = v0; ctx.a0 = a0; ctx.vf = vf; ctx.af = af;
         ctx.da = da; ctx.dv = dv;
         ctx.tb = base_tb * ((pass == 0) ? 1.0 : 3.0);
+
+        // The fast reference stays exhaustive: four segments, grids only.
+        for (int len = 1; len <= 4; ++len) {
+            int patterns = 1;
+            for (int k = 0; k < len; ++k) patterns *= 3;
+            for (int pi = 0; pi < patterns; ++pi) {
+                int code = pi;
+                double jerks[kPatternMaxLen];
+                bool has_nonzero = false, adjacent_mergeable = false;
+                for (int k = 0; k < len; ++k) {
+                    const int d = code % 3;
+                    code /= 3;
+                    jerks[k] = (d == 0) ? pr.j_max : (d == 1 ? -pr.j_max : 0.0);
+                    if (jerks[k] != 0.0) has_nonzero = true;
+                    if (k > 0 && ((jerks[k] != 0.0 && jerks[k] == jerks[k - 1]) ||
+                                  (jerks[k] == 0.0 && jerks[k - 1] == 0.0))) {
+                        adjacent_mergeable = true;
+                    }
+                }
+                if (!has_nonzero || adjacent_mergeable) continue;
+                solve_pattern(jerks, len, ctx);
+            }
+        }
+
+        for (const Seed& s : ctx.seeds) refine_seed(ctx, s);
+
+        if (ctx.found) {
+            best = ctx.best;
+            best_duration = ctx.best_duration;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Deep witness search for inputs the four-segment reference cannot resolve:
+// extends the pattern alphabet to six segments and swaps the exponential
+// leading-duration grid for randomized sampling plus seed refinement, with
+// progressively longer time bounds. Deterministic per input. This is a
+// feasibility probe, not an optimality reference -- any validated witness
+// proves the input feasible.
+bool deep_best(const RefProblem& pr, double v0, double a0, double vf, double af,
+               Traj& best, double& best_duration) {
+    const double da = af - a0, dv = vf - v0;
+    const double base_tb = std::min(120.0, (std::abs(da) + std::abs(dv)) / pr.j_max
+                                                  + 2.0 * (pr.lim.a_max - pr.lim.a_min) / pr.j_max
+                                                  + 4.0);
+
+    // Seed the sampler deterministically from the input so reruns agree.
+    const auto bits = [](double d) {
+        unsigned long long b; std::memcpy(&b, &d, sizeof(b)); return b;
+    };
+    std::mt19937 rng(static_cast<unsigned>(
+        (bits(v0) * 0x9E3779B97F4A7C15ull) ^ (bits(a0) * 0xBF58476D1CE4E5B9ull)
+        ^ (bits(vf) * 0x94D049BB133111EBull) ^ (bits(af) * 0xC2B2AE3D27D4EB4Full)));
+
+    for (int pass = 0; pass < 3; ++pass) {
+        SearchCtx ctx;
+        ctx.pr = pr;
+        ctx.v0 = v0; ctx.a0 = a0; ctx.vf = vf; ctx.af = af;
+        ctx.da = da; ctx.dv = dv;
+        const double tb_scale = (pass == 2)
+            ? (std::getenv("DEEP_TB_SCALE") ? std::atof(std::getenv("DEEP_TB_SCALE")) : 10.0)
+            : ((pass == 1) ? 3.0 : 1.0);
+        ctx.tb = base_tb * tb_scale;
+        ctx.rng = &rng;
 
         for (int len = 1; len <= kPatternMaxLen; ++len) {
             int patterns = 1;
@@ -469,6 +565,23 @@ bool reference_best(const RefProblem& pr, double v0, double a0, double vf, doubl
         }
     }
     return false;
+}
+
+// Heavy manual probe: --deep-case v0 a0 vf af vmax amax jmax
+int run_deep_case(double v0, double a0, double vf, double af, double vmax, double amax, double jmax) {
+    const RefProblem pr{{vmax, -vmax, amax, -amax}, jmax};
+    Traj best;
+    double dur = 0.0;
+    const bool found = deep_best(pr, v0, a0, vf, af, best, dur);
+    if (!found) {
+        std::printf("no witness found\n");
+        return 1;
+    }
+    std::printf("witness duration %.9f s\n", dur);
+    for (size_t i = 0; i < best.times.size(); ++i) {
+        std::printf("  [%9.6f s, j=%+.6g]\n", best.times[i], best.jerks[i]);
+    }
+    return 0;
 }
 
 void print_case(double v0, double a0, double vf, double af, double vmax, double amax, double jmax) {
@@ -754,6 +867,77 @@ int run_sweep(int count, unsigned seed) {
     std::printf("sweep(seed %u): %d inputs | clean=%d missed=%d violated=%d suboptimal=%d unverified=%d rejected=%d (certified=%d) both-miss=%d (certified=%d, open=%d) | cert-conflicts=%d\n",
                 seed, count, clean, missed, violated, suboptimal, unverified, rejected, rejected_certified, both_miss, both_miss_infeasible, both_miss - both_miss_infeasible, cert_conflicts);
     return cert_conflicts == 0 ? 0 : 1;
+}
+
+// Probe the open set: inputs where the solver errors AND the four-segment
+// reference finds nothing AND no certificate fires. For each, run the deep
+// witness search; a validated witness reclassifies the input as feasible
+// (unserved -- brake domain or solver family gap), otherwise it stays open.
+int run_open_sweep(int count, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> vel(-8.0, 8.0);
+    std::uniform_real_distribution<double> acc(-7.0, 7.0);
+    std::uniform_real_distribution<double> vmax_dist(0.5, 10.0);
+    std::uniform_real_distribution<double> amax_dist(0.5, 10.0);
+    std::uniform_real_distribution<double> jexp(std::log(0.3), std::log(15.0));
+
+    struct Sample6 { double v0, a0, vf, af, vmax, amax, jmax; };
+    int opened = 0, witnessed = 0, in_box_witnessed = 0;
+    std::vector<Sample6> witness_ex;
+
+    for (int i = 0; i < count; ++i) {
+        const double v0 = vel(rng), vf = vel(rng), a0 = acc(rng);
+        const double vmax = vmax_dist(rng), amax = amax_dist(rng);
+        const double jmax = std::exp(jexp(rng));
+        const double af = std::clamp(acc(rng), -0.99 * amax, 0.99 * amax);
+
+        const RefProblem pr{{vmax, -vmax, amax, -amax}, jmax};
+        Traj best;
+        double bdur = 0.0;
+        const bool ref_found = reference_best(pr, v0, a0, vf, af, best, bdur);
+
+        Ruckig<1> ruckig{0.005};
+        InputParameter<1> inp;
+        inp.control_interface = ControlInterface::Velocity;
+        inp.synchronization = Synchronization::None;
+        inp.current_velocity[0] = v0;
+        inp.current_acceleration[0] = a0;
+        inp.target_velocity[0] = vf;
+        inp.target_acceleration[0] = af;
+        inp.max_velocity[0] = vmax;
+        inp.max_acceleration[0] = amax;
+        inp.min_acceleration = std::array<double, 1>{-amax};
+        inp.max_jerk[0] = jmax;
+        Trajectory<1> traj;
+        const Result result = ruckig.calculate(inp, traj);
+
+        if (result == Result::Working || ref_found || result == Result::ErrorInvalidInput) continue;
+        if (necessarily_infeasible(pr, v0, a0, vf, af)) continue;
+
+        // An open case: probe it deeply.
+        ++opened;
+        Traj witness;
+        double wdur = 0.0;
+        if (deep_best(pr, v0, a0, vf, af, witness, wdur)) {
+            ++witnessed;
+            const bool in_box = std::abs(v0) <= vmax && std::abs(a0) <= amax
+                && std::abs(vf) <= vmax && std::abs(af) <= amax;
+            if (in_box) ++in_box_witnessed;
+            if (witness_ex.size() < 12) {
+                witness_ex.push_back({v0, a0, vf, af, vmax, amax, jmax});
+                std::printf("WITNESS%s v0=%.9g a0=%.9g vf=%.9g af=%.9g vmax=%.6g amax=%.6g jmax=%.6g dur=%.6f segs:",
+                            in_box ? "-INBOX" : "", v0, a0, vf, af, vmax, amax, jmax, wdur);
+                for (size_t si = 0; si < witness.times.size(); ++si) {
+                    std::printf(" [%.6g s, j=%+.4g]", witness.times[si], witness.jerks[si]);
+                }
+                std::printf("\n");
+            }
+        }
+    }
+
+    std::printf("open-sweep(seed %u): %d inputs | open=%d witnessed=%d (in-box=%d) still-open=%d\n",
+                seed, count, opened, witnessed, in_box_witnessed, opened - witnessed);
+    return 0;
 }
 
 } // namespace
@@ -1978,10 +2162,21 @@ int run_sync_sweep(int count, unsigned seed, int dofs) {
 
 
 int main(int argc, char* argv[]) {
+    if (argc >= 2 && std::strcmp(argv[1], "--sweep-open") == 0) {
+        const int count = (argc >= 3) ? std::atoi(argv[2]) : 200;
+        const unsigned sd = (argc >= 4) ? static_cast<unsigned>(std::atoi(argv[3])) : 42u;
+        return run_open_sweep(count, sd);
+    }
+
     if (argc >= 2 && std::strcmp(argv[1], "--case") == 0 && argc >= 9) {
         return run_case(atof(argv[2]), atof(argv[3]), atof(argv[4]), atof(argv[5]),
                         atof(argv[6]), atof(argv[7]), atof(argv[8]));
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--deep-case") == 0 && argc >= 9) {
+        return run_deep_case(atof(argv[2]), atof(argv[3]), atof(argv[4]), atof(argv[5]),
+                             atof(argv[6]), atof(argv[7]), atof(argv[8]));
+    }
+
     if (argc >= 2 && std::strcmp(argv[1], "--sweep-sync") == 0) {
         const int count = (argc >= 3) ? std::atoi(argv[2]) : 500;
         const unsigned seed = (argc >= 4) ? static_cast<unsigned>(std::atoi(argv[3])) : 42u;
