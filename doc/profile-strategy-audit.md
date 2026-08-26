@@ -191,16 +191,17 @@ acceleration endpoint (the categories overlap). The 107 fully in-box cases
 are now covered by the one-signed transition certificate.
 
 The sampled first-entry envelope probe (`OPEN_ENVELOPE=1`) adds held-outside
-recovery, jerk-to-boundary, and velocity-to-boundary prefixes, then replans
-from a numerically refined first full-box entry state and validates the
-concatenated trajectory. Full-scale envelope-only runs with
-`OPEN_SKIP_DEEP=1 ENVELOPE_SAMPLES=100` produced zero envelope witnesses.
-The diagnostic path reported no additional witness even when run with
-eight-segment deep-search settings. It also could not recover a known
-six-segment witness from an exact boundary entry. This exposes a numerical
-knife-edge in reference Step 1, not a certificate: the next safe lever is
-boundary-aware/interval entry-envelope analysis, rather than broader endpoint
-bounds. The 449 residue remains explicitly open.
+recovery, jerk-to-boundary, and velocity-to-boundary prefixes. First-entry
+detection now splits every constant-jerk prefix at its exact quadratic
+velocity-bound and linear acceleration-bound events, so a narrow inside
+interval cannot be skipped. It then replans from the numerically refined
+first full-box entry state and validates the concatenated trajectory.
+Envelope-only runs produced zero additional witnesses, including attempts at
+exact first-entry states and small positive offsets along the same continuous
+prefix. This is negative evidence about the current reference replan, not a
+certificate: the next safe lever is interval/boundary-aware entry-envelope
+analysis rather than broader endpoint bounds. The 449 residue remains
+explicitly open.
 
 ## Third Resolution (landed 2026-08-25): refusals with certificates
 

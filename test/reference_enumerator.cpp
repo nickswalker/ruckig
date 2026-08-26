@@ -589,28 +589,40 @@ static bool first_entry(const Traj& prefix, const RefProblem& pr, double v0, dou
     for (size_t i = 0; i < prefix.times.size(); ++i) {
         const double dt = prefix.times[i], j = prefix.jerks[i];
         if (dt <= 0.0) continue;
-        double previous = 0.0;
-        bool previous_inside = false;
-        for (int k = 1; k <= 64; ++k) {
-            const double current = dt * static_cast<double>(k) / 64.0;
-            const auto [vc, ac] = integrate_va(v, a, j, current);
-            const bool current_inside = state_inside(vc, ac, pr.lim);
-            if (current_inside && !previous_inside) {
-                double lo = previous, hi = current;
-                for (int iter = 0; iter < 60; ++iter) {
-                    const double mid = (lo + hi) / 2.0;
-                    const auto [vm, am] = integrate_va(v, a, j, mid);
-                    if (state_inside(vm, am, pr.lim)) hi = mid;
-                    else lo = mid;
+        std::vector<double> cuts {0.0, dt};
+        for (const double bound : {pr.lim.v_min, pr.lim.v_max}) {
+            const double c = v - bound;
+            if (std::abs(j) > 0.0) {
+                const double disc = a * a - 2.0 * j * c;
+                if (disc >= 0.0) {
+                    const double root = std::sqrt(disc);
+                    for (const double t : {(-a - root) / j, (-a + root) / j}) {
+                        if (t > 0.0 && t < dt) cuts.push_back(t);
+                    }
                 }
-                const auto [ve, ae] = integrate_va(v, a, j, hi);
-                entry_time = elapsed + hi;
-                entry_v = ve;
-                entry_a = ae;
-                return true;
+            } else if (std::abs(a) > 0.0) {
+                const double t = -c / a;
+                if (t > 0.0 && t < dt) cuts.push_back(t);
             }
-            previous = current;
-            previous_inside = current_inside;
+        }
+        if (std::abs(j) > 0.0) {
+            for (const double bound : {pr.lim.a_min, pr.lim.a_max}) {
+                const double t = (bound - a) / j;
+                if (t > 0.0 && t < dt) cuts.push_back(t);
+            }
+        }
+        std::sort(cuts.begin(), cuts.end());
+        cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+        for (size_t k = 0; k + 1 < cuts.size(); ++k) {
+            const double lo = cuts[k], hi = cuts[k + 1];
+            const double mid = (lo + hi) / 2.0;
+            const auto [vm, am] = integrate_va(v, a, j, mid);
+            if (!state_inside(vm, am, pr.lim)) continue;
+            const auto [ve, ae] = integrate_va(v, a, j, lo);
+            entry_time = elapsed + lo;
+            entry_v = ve;
+            entry_a = ae;
+            return true;
         }
         const auto [ve, ae] = integrate_va(v, a, j, dt);
         v = ve;
@@ -618,6 +630,20 @@ static bool first_entry(const Traj& prefix, const RefProblem& pr, double v0, dou
         elapsed += dt;
     }
     return false;
+}
+
+static std::tuple<double, double, double> state_at_time(const Traj& traj, double v0, double a0, double time) {
+    double v = v0, a = a0, elapsed = 0.0;
+    for (size_t i = 0; i < traj.times.size(); ++i) {
+        const double local = std::clamp(time - elapsed, 0.0, traj.times[i]);
+        if (local > 0.0) {
+            v += local * (a + local * traj.jerks[i] / 2.0);
+            a += local * traj.jerks[i];
+        }
+        elapsed += traj.times[i];
+        if (elapsed >= time) break;
+    }
+    return {elapsed, v, a};
 }
 
 static bool envelope_witness(const RefProblem& pr, double v0, double a0, double vf, double af,
@@ -630,29 +656,44 @@ static bool envelope_witness(const RefProblem& pr, double v0, double a0, double 
     int replans = 0;
     std::uniform_real_distribution<double> unit(0.0, 1.0);
     auto try_prefix = [&](const Traj& prefix) {
-        double te{}, ve{}, ae{};
-        if (!first_entry(prefix, pr, v0, a0, te, ve, ae)) return false;
-        ++replans;
-        Traj suffix;
-        double suffix_duration = 0.0;
-        if (!reference_best(pr, ve, ae, vf, af, suffix, suffix_duration)) return false;
-        Traj combined;
-        double remaining = te;
-        for (size_t i = 0; i < prefix.times.size() && remaining > 0.0; ++i) {
-            const double dt = std::min(prefix.times[i], remaining);
-            if (dt > 0.0) {
-                combined.times.push_back(dt);
-                combined.jerks.push_back(prefix.jerks[i]);
+        double first_time{}, first_v{}, first_a{};
+        if (!first_entry(prefix, pr, v0, a0, first_time, first_v, first_a)) return false;
+
+        double prefix_total = std::accumulate(prefix.times.begin(), prefix.times.end(), 0.0);
+        const double scale = std::max(1.0, first_time);
+        const std::array<double, 7> post_entry_offsets {
+            0.0, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5
+        };
+        for (const double relative_offset : post_entry_offsets) {
+            const double probe_time = std::min(prefix_total, first_time + relative_offset * scale);
+            const auto [ignored_time, ve, ae] = state_at_time(prefix, v0, a0, probe_time);
+            (void)ignored_time;
+            if (!state_inside(ve, ae, pr.lim)) continue;
+            ++replans;
+
+            Traj suffix;
+            double suffix_duration = 0.0;
+            if (!reference_best(pr, ve, ae, vf, af, suffix, suffix_duration)) continue;
+
+            Traj combined;
+            double remaining = probe_time;
+            for (size_t i = 0; i < prefix.times.size() && remaining > 0.0; ++i) {
+                const double dt = std::min(prefix.times[i], remaining);
+                if (dt > 0.0) {
+                    combined.times.push_back(dt);
+                    combined.jerks.push_back(prefix.jerks[i]);
+                }
+                remaining -= dt;
             }
-            remaining -= dt;
+            combined.times.insert(combined.times.end(), suffix.times.begin(), suffix.times.end());
+            combined.jerks.insert(combined.jerks.end(), suffix.jerks.begin(), suffix.jerks.end());
+            std::vector<Violation> violations;
+            if (!validate_candidate(combined, pr, v0, a0, vf, af, violations)) continue;
+            best = std::move(combined);
+            best_duration = std::accumulate(best.times.begin(), best.times.end(), 0.0);
+            return true;
         }
-        combined.times.insert(combined.times.end(), suffix.times.begin(), suffix.times.end());
-        combined.jerks.insert(combined.jerks.end(), suffix.jerks.begin(), suffix.jerks.end());
-        std::vector<Violation> violations;
-        if (!validate_candidate(combined, pr, v0, a0, vf, af, violations)) return false;
-        best = std::move(combined);
-        best_duration = std::accumulate(best.times.begin(), best.times.end(), 0.0);
-        return true;
+        return false;
     };
 
     std::vector<Traj> directed;
@@ -725,6 +766,7 @@ static bool envelope_witness(const RefProblem& pr, double v0, double a0, double 
     }
 
 
+
     for (int sample = 0; sample < samples && replans < 256; ++sample) {
         const int len = 1 + static_cast<int>(rng() % 4);
         double jerks[kPatternMaxLen], times[kPatternMaxLen] = {0.0};
@@ -740,6 +782,39 @@ static bool envelope_witness(const RefProblem& pr, double v0, double a0, double 
                         std::vector<double>(jerks, jerks + len)})) return true;
     }
     return false;
+}
+// Deterministic boundary diagnostic using the previously known six-segment
+// witness. It compares an exact first-entry replan with infinitesimally later
+// states along the same prefix while preserving continuity.
+int run_entry_case() {
+    const double vmax = 4.3900396177988412;
+    const double amax = 4.5155466094038043;
+    const double jmax = 7.4704325964038043;
+    const RefProblem pr{{vmax, -vmax, amax, -amax}, jmax};
+    const double v0 = 2.1593607521627209, a0 = -4.613308849089529;
+    const double vf = 4.0774051498249353, af = -4.470391143647545;
+    const Traj prefix{{2.98884, 1.23037, 3.49549, 1.21124},
+                      {0.0, jmax, 0.0, -jmax}};
+    double te{}, ve{}, ae{};
+    if (!first_entry(prefix, pr, v0, a0, te, ve, ae)) {
+        std::printf("entry-case: no entry found\n");
+        return 1;
+    }
+    std::printf("entry-case: t=%.12g v=%.12g a=%.12g inside=%s\n",
+                te, ve, ae, state_inside(ve, ae, pr.lim) ? "yes" : "no");
+    for (const double offset : {0.0, 1e-10, 1e-8, 1e-6, 1e-4}) {
+        const double t = std::min(std::accumulate(prefix.times.begin(), prefix.times.end(), 0.0),
+                                  te + offset * std::max(1.0, te));
+        const auto [ignored, pv, pa] = state_at_time(prefix, v0, a0, t);
+        (void)ignored;
+        Traj suffix;
+        double duration = 0.0;
+        const bool found = state_inside(pv, pa, pr.lim)
+            && reference_best(pr, pv, pa, vf, af, suffix, duration);
+        std::printf("  offset=%.3g v=%.12g a=%.12g replan=%s\n",
+                    offset, pv, pa, found ? "yes" : "no");
+    }
+    return 0;
 }
 
 // Heavy manual probe: --deep-case v0 a0 vf af vmax amax jmax
@@ -2378,6 +2453,9 @@ int main(int argc, char* argv[]) {
                              atof(argv[6]), atof(argv[7]), atof(argv[8]));
     }
 
+    if (argc >= 2 && std::strcmp(argv[1], "--entry-case") == 0) {
+        return run_entry_case();
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--sweep-sync") == 0) {
         const int count = (argc >= 3) ? std::atoi(argv[2]) : 500;
         const unsigned seed = (argc >= 4) ? static_cast<unsigned>(std::atoi(argv[3])) : 42u;

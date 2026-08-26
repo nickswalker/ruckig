@@ -277,24 +277,24 @@ plus seed refinement under progressively longer time bounds. Findings:
   added no witness beyond the existing 85, including one full-sample
   seed-42 run. The sampled first-entry envelope probe (`OPEN_ENVELOPE=1`)
   adds held-outside recovery, jerk-to-boundary, and velocity-to-boundary
-  prefixes, then replans from the numerically refined first full-box entry
-  state and validates the concatenated trajectory. It produced no new
-  witnesses in the bounded sample and could not recover a known witness from
-  an exact boundary entry, exposing the remaining numerical knife-edge:
-  reference Step 1 needs a boundary-robust entry-state treatment before an
-  envelope can support certificates. No infeasibility labels are emitted by
-  this probe. The next certificate-safe lever is therefore an interval/
-  boundary-aware entry-envelope feasibility analysis, not broader endpoint
-  bounds.
+  prefixes. First-entry detection now splits every constant-jerk prefix at
+  its exact quadratic velocity-bound and linear acceleration-bound events,
+  so a narrow inside interval cannot be skipped. It then replans from the
+  numerically refined first full-box entry state and validates the
+  concatenated trajectory. It produced no new witnesses in the bounded
+  sample and could not recover a known witness from an exact boundary entry,
+  exposing the remaining numerical knife-edge: reference Step 1 needs a
+  boundary-robust entry-state treatment before an envelope can support
+  certificates. No infeasibility labels are emitted by this probe. The next
+  certificate-safe lever is therefore an interval/boundary-aware
+  entry-envelope feasibility analysis, not broader endpoint bounds.
 
-Full-scale envelope-only measurement over the same nominal 14k distribution
-(seeds 42/6000, 43/4000, 44/4000; `OPEN_SKIP_DEEP=1 OPEN_ENVELOPE=1
-ENVELOPE_SAMPLES=100`) produced **zero envelope witnesses**. That diagnostic
-mode reported 144, 120, and 123 open candidates per seed; because its
-candidate-generation path is separate from the main classification sweep,
-those counts are not used to reclassify the main 449 residue. The only valid
-conclusion is negative: this sampled prefix/replan probe has not found an
-additional witness or a certificate-safe envelope subset.
+The envelope-only measurement over the nominal seed distributions produced
+zero additional witnesses. The diagnostic tries exact first-entry states and
+small positive offsets along the same continuous prefix; the known boundary
+case still has no successful in-box replan. This is negative evidence about
+the current reference replan, not an infeasibility proof, so the main
+disposition remains unchanged.
 
 Post-investigation disposition (seeds 42/6000, 43/4000, 44/4000): clean
 5425, violated 0, missed 413 (brake domain), suboptimal 692, unverified 22,
