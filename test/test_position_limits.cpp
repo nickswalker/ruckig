@@ -448,8 +448,109 @@ TEST_CASE("[brake] decelerating state inside its stop budget is not braked") {
     Trajectory<2> traj2;
     CHECK(otg2.calculate(input2, traj2) == Result::Working);
 }
+TEST_CASE("[target] start whose full stop overruns the wall but whose plan fits is not refused") {
+    // The start-state certificate used to demand that the start state can come
+    // to a FULL rest (v = 0 and a = 0) inside the limits. That is stricter than
+    // physical feasibility: a plan may brake maximally, dip partway toward the
+    // wall, and come back without its acceleration ever vanishing there. What
+    // the workspace contract promises is that the trajectory itself -- plus an
+    // end-state stop margin -- stays inside the bounds. Here the time-optimal
+    // trajectory dips to p_min = -0.843274043..., so a lower bound strictly
+    // below that dip admits a compliant trajectory; the full stop from
+    // v0 = -2 would need 0.894... and used to trigger a false rejection.
+    Ruckig<1> otg;
+    InputParameter<1> input;
+    input.current_position[0] = 0.0;
+    input.current_velocity[0] = -2.0;
+    input.current_acceleration[0] = 0.0;
+    input.target_position[0] = 2.0;
+    input.target_velocity[0] = 0.0;
+    input.target_acceleration[0] = 0.0;
+    input.max_velocity[0] = 10.0;
+    input.max_acceleration[0] = 10.0;
+    input.max_jerk[0] = 10.0;
 
-TEST_CASE("[target] stop-margin certificates refuse early") {
+    // Reference: the unconstrained optimum and its demonstrated dip.
+    InputParameter<1> free_input = input;
+    Trajectory<1> free_traj;
+    REQUIRE( otg.calculate(free_input, free_traj) == Result::Working );
+    double dip = std::numeric_limits<double>::infinity();
+    {
+        const double duration = free_traj.get_duration();
+        for (int i = 0; i <= 200000; ++i) {
+            std::array<double, 1> pv {};
+            free_traj.at_time(duration * i / 200000, pv);
+            dip = std::min(dip, pv[0]);
+        }
+    }
+
+    // A sweep of bounds hugging the demonstrated dip from below must all be
+    // accepted, and every accepted trajectory must stay inside them.
+    for (const double slack : {1e-3, 1e-4, 1e-5, 1e-6}) {
+        CAPTURE( slack );
+        InputParameter<1> bounded = input;
+        bounded.min_position[0] = dip - slack;
+        bounded.max_position[0] = std::numeric_limits<double>::infinity();
+
+        Trajectory<1> traj;
+        REQUIRE( otg.calculate(bounded, traj) == Result::Working );
+        assert_extrema_within(traj, dip - slack, std::numeric_limits<double>::infinity(), "hugging lower bound");
+    }
+}
+TEST_CASE("[target] lower bounds alone do not reject a provably compliant plan") {
+    // Fuzzer-proven false rejection (BoundsFuzzer Finding 2): the
+    // unconstrained time-optimal trajectory stays strictly above every
+    // min_position (clearances ~1.39 / ~0.049 / ~4.85) and satisfies the
+    // end-state stop margins, yet the bounded solve returned
+    // ErrorPositionalLimits -- for ANY single DoF's lower bound alone, and
+    // widening the bounds by 5e-2 of scale did not heal it.
+    Ruckig<3> otg;
+    InputParameter<3> input;
+    input.current_position = {-2.5555832699590129, -4.4356513010407097, 9.8052142795892614};
+    input.current_velocity = {3.7056540171918666, -3.9837144392379935, -0.55547725824992522};
+    input.current_acceleration = {1.6587249419990702, 2.7221521738026393, 2.9284864534018249};
+    input.target_position = {0.3894192410433579, 0.27360591631677167, -4.2553520663764521};
+    input.target_velocity = {-1.4348732157444744, -1.2749072517722704, 0.95334566197060777};
+    input.target_acceleration = {-1.0632628039564549, -1.9250252558576815, -1.9018744419685905};
+    input.max_velocity = {4.6356664243188472, 6.7680583600613851, 8.4460108814389869};
+    input.max_acceleration = {10.724241779147532, 17.130729402587537, 16.084405708842962};
+    input.max_jerk = {48.33284727863861, 32.6231344119429, 26.337979728136332};
+    input.synchronization = Synchronization::TimeIfNecessary;
+
+    const std::array<double, 3> min_bounds {-3.9456243546782845, -5.5158902160907459, -9.3677681326092799};
+
+    const auto check_bounded = [&](const char* context) {
+        CAPTURE( context );
+        Trajectory<3> traj;
+        REQUIRE( otg.calculate(input, traj) == Result::Working );
+        const double duration = traj.get_duration();
+        constexpr int samples = 20000;
+        for (int i = 0; i <= samples; ++i) {
+            std::array<double, 3> p {}, v {}, a {}, j {};
+            size_t section;
+            traj.at_time(duration * i / samples, p, v, a, j, section);
+            for (size_t dof = 0; dof < 3; ++dof) {
+                CHECK( p[dof] >= min_bounds[dof] - LIMIT_TOL );
+            }
+        }
+    };
+
+    // All three bounds together ...
+    input.min_position = min_bounds;
+    check_bounded("all three lower bounds");
+
+    // ... and each single DoF's lower bound alone.
+    for (size_t dof = 0; dof < 3; ++dof) {
+        for (size_t k = 0; k < 3; ++k) {
+            input.min_position[k] = (k == dof)
+                ? min_bounds[k]
+                : -std::numeric_limits<double>::infinity();
+        }
+        check_bounded("single lower bound");
+    }
+}
+ 
+ TEST_CASE("[target] stop-margin certificates refuse early") {
     // Q2/Q5: an end state that cannot come to rest inside the limits is
     // refused by closed-form certificate, before any search runs.
     Ruckig<1> otg;

@@ -1106,14 +1106,22 @@ public:
     //! deterministic and bounded to one extra solve on the failure path.
     template<bool throw_error>
     Result calculate(const InputParameter<DOFs, CustomVector>& inp, Trajectory<DOFs, CustomVector>& traj, double delta_time, bool& was_interrupted) {
-        // Closed-form infeasibility certificates, checked before any solve:
+        // Closed-form infeasibility certificate, checked before any solve:
         // for the position interface the trajectory ends exactly at the
         // user's (pf, vf, af), so if that state cannot come to rest inside
         // the limits no repair knob can ever help -- every profile of every
         // duration violates. Refusing here removes exactly the inputs on
         // which the bounded searches below would burn their full budget for
-        // nothing. The same certificate applies to a start state that is
-        // inside the box (one outside is allowed back in; see
+        // nothing.
+        //
+        // Deliberately NOT mirrored for the start state: demanding that the
+        // start can come to a full stop (v = 0 and a = 0) inside the limits is
+        // stricter than physical feasibility -- a plan may brake maximally,
+        // dip toward the wall, and come back without its acceleration ever
+        // vanishing there -- and refused feasible plans that way. The start
+        // state is instead handled by the enforcement machinery: a brake
+        // trajectory aware of the limits, the step-1 velocity-box search, and
+        // the final gate with the end-state stop margin below.
         bool limits_active {false};
         for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
             limits_active |= std::isfinite(inp.max_position[dof]) || std::isfinite(inp.min_position[dof]);
@@ -1141,16 +1149,6 @@ public:
                     || pf - stop_down(inp.target_velocity[dof], inp.target_acceleration[dof]) < p_min - position_limit_tolerance(p_min)) {
                     if constexpr (throw_error) {
                         throw RuckigError("target state of DoF " + std::to_string(dof) + " cannot come to rest inside the position limits, input: " + inp.to_string());
-                    }
-                    return Result::ErrorPositionalLimits;
-                }
-
-                const double p0 = inp.current_position[dof];
-                if (p0 >= p_min && p0 <= p_max
-                    && (p0 + stop_up(inp.current_velocity[dof], inp.current_acceleration[dof]) > p_max + position_limit_tolerance(p_max)
-                        || p0 - stop_down(inp.current_velocity[dof], inp.current_acceleration[dof]) < p_min - position_limit_tolerance(p_min))) {
-                    if constexpr (throw_error) {
-                        throw RuckigError("current state of DoF " + std::to_string(dof) + " cannot stay inside the position limits, input: " + inp.to_string());
                     }
                     return Result::ErrorPositionalLimits;
                 }
