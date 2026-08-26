@@ -546,41 +546,28 @@ int run_case(double v0, double a0, double vf, double af, double vmax, double ama
     return 0;
 }
 
-// True when no trajectory respecting the velocity limits can exist: sitting
-// at a velocity boundary with acceleration pushing further out forces an
-// excursion of at least a^2 / (2*jMax). Even driving the acceleration
-// straight to zero at maximum jerk, the state overshoots the box -- so every
-// box-respecting trajectory violates it. Used to classify consistent
-// solver/enumerator refusals with an explicit, machine-checkable certificate.
+// True when no trajectory respecting the velocity limits can exist: the
+// shared descent-bound certificate engine proves it (endpoint doom plus
+// last-ascent rules; include/ruckig/infeasibility.hpp). The engine is gated
+// on both endpoints being inside the velocity box -- out-of-box states are
+// brake domain, where deepening before re-entry is legal and no endpoint
+// bound says anything. Used to classify consistent solver/enumerator
+// refusals with an explicit, machine-checkable certificate; the sweeps
+// additionally count cert-conflicts (certificate fired, yet a valid
+// solution exists) which must stay zero.
 bool necessarily_infeasible(const RefProblem& pr, double v0, double a0, double vf, double af,
                             std::string* certificate = nullptr) {
-    const auto doomed = [&](double v, double a, const char* which, std::string* out) {
-        if (a > 0.0 && v + a * a / (2 * pr.j_max) > pr.lim.v_max + 1e-9) {
-            if (out) {
-                *out += std::string(which) + ": upward doom -- v=" + std::to_string(v)
-                    + " + a^2/(2j)=" + std::to_string(a * a / (2 * pr.j_max))
-                    + " > vMax=" + std::to_string(pr.lim.v_max);
-            }
-            return true;
-        }
-        if (a < 0.0 && v - a * a / (2 * pr.j_max) < pr.lim.v_min - 1e-9) {
-            if (out) {
-                *out += std::string(which) + ": downward doom -- v=" + std::to_string(v)
-                    + " - a^2/(2j)=" + std::to_string(a * a / (2 * pr.j_max))
-                    + " < vMin=" + std::to_string(pr.lim.v_min);
-            }
-            return true;
-        }
+    const auto cert = infeasibility::evaluate_velocity(v0, a0, vf, af,
+        infeasibility::Box{pr.lim.v_min, pr.lim.v_max, pr.lim.a_min, pr.lim.a_max}, pr.j_max);
+    if (cert.kind == infeasibility::Kind::None) {
         return false;
-    };
-    if (pr.j_max <= 0.0 || !std::isfinite(pr.j_max)) return false;
-    std::string scratch;
-    const bool start_doom = doomed(v0, a0, "start", certificate ? &scratch : nullptr);
-    const bool target_doom = start_doom ? false : doomed(vf, af, "target", certificate ? &scratch : nullptr);
-    if ((start_doom || target_doom) && certificate) {
-        *certificate = scratch;
     }
-    return start_doom || target_doom;
+    if (certificate) {
+        *certificate = std::string(infeasibility::kind_name(cert.kind))
+            + ": forced velocity " + std::to_string(cert.bound)
+            + " leaves [" + std::to_string(pr.lim.v_min) + ", " + std::to_string(pr.lim.v_max) + "]";
+    }
+    return true;
 }
 
 int run_sweep(int count, unsigned seed) {
@@ -608,6 +595,14 @@ int run_sweep(int count, unsigned seed) {
     int both_miss_infeasible = 0;
     int alt_dumps = 0;
     std::vector<Sample6> open_miss_ex;
+    // Certificate bookkeeping: per-kind counts over all certified refusals,
+    // plus cert-conflicts -- a certificate firing on an input with a known
+    // valid solution. Any conflict means the engine is unsound and fails the
+    // sweep; zero across the sweeps is the empirical soundness evidence.
+    std::map<std::string, int> cert_kinds;
+    int cert_conflicts = 0;
+    int rejected_certified = 0;
+    std::vector<Sample6> conflict_ex;
 
     for (int i = 0; i < count; ++i) {
         const double v0 = vel(rng), vf = vel(rng), a0 = acc(rng);
@@ -637,7 +632,24 @@ int run_sweep(int count, unsigned seed) {
 
         const auto ex = [&]() { return Sample6{v0, a0, vf, af, vmax, amax, jmax}; };
 
+        const bool certified = necessarily_infeasible(pr, v0, a0, vf, af);
+
+        if (certified && (ref_found || result == Result::Working)) {
+            ++cert_conflicts;
+            if (conflict_ex.size() < 8) {
+                conflict_ex.push_back(ex());
+            }
+        }
+
         if (result == Result::ErrorInvalidInput) {
+            // Validation rejections include the target-side certificates,
+            // which front-run what used to be explicit step-1 failures.
+            if (certified) {
+                ++rejected_certified;
+                std::string kind_cert;
+                necessarily_infeasible(pr, v0, a0, vf, af, &kind_cert);
+                ++cert_kinds[kind_cert];
+            }
             ++rejected;
             continue;
         }
@@ -645,10 +657,10 @@ int run_sweep(int count, unsigned seed) {
             if (ref_found) {
                 ++missed;
                 ++miss_patterns[pattern_of(best)];
-                // Dump only in-box, non-doomed misses: out-of-box and
-                // physically-doomed inputs are the brake domain, where the
-                // enumerator's free pattern search finds recoveries the
-                // solver is not required to express.
+                // Dump only in-box, uncertified misses: out-of-box inputs
+                // are brake domain (the enumerator's free pattern search
+                // finds recoveries no family table should express), and
+                // certified inputs are proven infeasible.
                 const bool in_box = std::abs(v0) <= vmax && std::abs(a0) <= amax
                     && std::abs(vf) <= vmax && std::abs(af) <= amax;
                 if (in_box && !necessarily_infeasible(pr, v0, a0, vf, af) && missed_ex.size() < 24) {
@@ -658,6 +670,9 @@ int run_sweep(int count, unsigned seed) {
                 ++both_miss;
                 if (necessarily_infeasible(pr, v0, a0, vf, af)) {
                     ++both_miss_infeasible;
+                    std::string kind_cert;
+                    necessarily_infeasible(pr, v0, a0, vf, af, &kind_cert);
+                    ++cert_kinds[kind_cert];
                 } else if (open_miss_ex.size() < 8) {
                     open_miss_ex.push_back(ex());
                 }
@@ -729,14 +744,16 @@ int run_sweep(int count, unsigned seed) {
     };
     dump_hist("miss", miss_patterns);
     dump_hist("slow", slow_patterns);
+    dump_hist("cert", cert_kinds);
     dump("MISSED", missed_ex);
     dump("VIOLATED", violated_ex);
     dump("SUBOPTIMAL", suboptimal_ex);
     dump("UNVERIFIED", unverified_ex);
     dump("OPEN-MISS", open_miss_ex);
-    std::printf("sweep(seed %u): %d inputs | clean=%d missed=%d violated=%d suboptimal=%d unverified=%d rejected=%d both-miss=%d (provably-infeasible=%d, open=%d)\n",
-                seed, count, clean, missed, violated, suboptimal, unverified, rejected, both_miss, both_miss_infeasible, both_miss - both_miss_infeasible);
-    return 0;
+    dump("CERT-CONFLICT", conflict_ex);
+    std::printf("sweep(seed %u): %d inputs | clean=%d missed=%d violated=%d suboptimal=%d unverified=%d rejected=%d (certified=%d) both-miss=%d (certified=%d, open=%d) | cert-conflicts=%d\n",
+                seed, count, clean, missed, violated, suboptimal, unverified, rejected, rejected_certified, both_miss, both_miss_infeasible, both_miss - both_miss_infeasible, cert_conflicts);
+    return cert_conflicts == 0 ? 0 : 1;
 }
 
 } // namespace
