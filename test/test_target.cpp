@@ -97,23 +97,23 @@ public:
 
 
 // True when no trajectory respecting the velocity limits can exist for this
-// input: sitting at the velocity boundary with acceleration still pushing
-// outward (at either the start or the target state) forces an unavoidable
-// excursion of at least a^2 / (2*jMax) before the acceleration can be turned
-// around. See doc/profile-strategy-audit.md (#213 infeasibility proof).
+// input: the shared descent-bound certificate engine proves it (endpoint
+// doom plus last-ascent rules; see include/ruckig/infeasibility.hpp and the
+// #213 infeasibility proof in doc/profile-strategy-audit.md). A feasible
+// input never certifies -- the reference-enumerator sweeps fail on any
+// cert-conflict.
 template<size_t DOFs>
 bool velocity_input_necessarily_violates(const InputParameter<DOFs>& input) {
     for (size_t dof = 0; dof < DOFs; ++dof) {
         const double vMax = input.max_velocity[dof];
         const double vMin = input.min_velocity ? input.min_velocity.value()[dof] : -vMax;
-        const double jMax = input.max_jerk[dof];
-        if (!std::isfinite(jMax) || jMax <= 0.0) { continue; }
-        const double v0 = input.current_velocity[dof], a0 = input.current_acceleration[dof];
-        const double vf = input.target_velocity[dof], af = input.target_acceleration[dof];
-        if (a0 > 0.0 && v0 + a0 * a0 / (2 * jMax) > vMax + 1e-9) { return true; }
-        if (a0 < 0.0 && v0 - a0 * a0 / (2 * jMax) < vMin - 1e-9) { return true; }
-        if (af > 0.0 && vf + af * af / (2 * jMax) > vMax + 1e-9) { return true; }
-        if (af < 0.0 && vf - af * af / (2 * jMax) < vMin - 1e-9) { return true; }
+        const double aMax = input.max_acceleration[dof];
+        const double aMin = input.min_acceleration ? input.min_acceleration.value()[dof] : -aMax;
+        const auto cert = infeasibility::evaluate_velocity(
+            input.current_velocity[dof], input.current_acceleration[dof],
+            input.target_velocity[dof], input.target_acceleration[dof],
+            infeasibility::Box{vMin, vMax, aMin, aMax}, input.max_jerk[dof]);
+        if (cert.kind != infeasibility::Kind::None) { return true; }
     }
     return false;
 }
@@ -130,7 +130,16 @@ void check_calculation(OTGType& ruckig, InputParameter<DOFs>& input) {
         result = ruckig.update(input, output);
     } catch (const RuckigError& e) {
         // Throwing interface: same gate as the Result-based branch below.
+        // "error in step" is the generic step-1 failure, acceptable only for
+        // provably unservable inputs; "no limit-respecting trajectory" and
+        // "will inevitably" are the certificate-backed refusals (calculator
+        // classification and input validation respectively).
         if (std::string(e.what()).find("error in step") != std::string::npos
+            && velocity_input_necessarily_violates(input)) {
+            return;
+        }
+        if ((std::string(e.what()).find("no limit-respecting trajectory exists") != std::string::npos
+                || std::string(e.what()).find("will inevitably") != std::string::npos)
             && velocity_input_necessarily_violates(input)) {
             return;
         }
@@ -148,6 +157,12 @@ void check_calculation(OTGType& ruckig, InputParameter<DOFs>& input) {
         throw;
     }
     if (result == Result::ErrorTrajectoryDuration) {
+        return;
+    }
+    if (result == Result::ErrorInvalidInput || result == Result::ErrorInevitableLimitViolation) {
+        // Validation rejection or calculator-classified physics refusal:
+        // both must be backed by a certificate; anything else is a finding.
+        CHECK( velocity_input_necessarily_violates(input) );
         return;
     }
     if (result == Result::ErrorExecutionTimeCalculation) {
@@ -915,6 +930,75 @@ TEST_CASE("velocity-second-random-3") {
         // min_l.fill_min(*input.min_acceleration, input.target_acceleration);
 
         check_calculation(ruckig, input);
+    }
+}
+
+TEST_CASE("velocity-infeasibility-certificates") {
+    Ruckig<1> otg {0.005};
+    InputParameter<1> input;
+    input.control_interface = ControlInterface::Velocity;
+    input.synchronization = Synchronization::None;
+
+    // #213 body input: provably infeasible (target-upward-ascent: any
+    // trajectory into (4, -3) under vMax = 5, jMax = 3 has passed through
+    // v >= 5.33 while a0 <= 0 caps the descent bound at (9-1)/6). Validation
+    // must front-run step 1 with a clean rejection.
+    input.current_velocity[0] = 5.0;
+    input.current_acceleration[0] = -1.0;
+    input.target_velocity[0] = 4.0;
+    input.target_acceleration[0] = -3.0;
+    input.max_velocity[0] = 5.0;
+    input.max_acceleration[0] = 4.0;
+    input.min_acceleration = std::array<double, 1>{-4.0};
+    input.max_jerk[0] = 3.0;
+
+    CHECK( velocity_input_necessarily_violates(input) );
+    {
+        Trajectory<1> traj;
+        CHECK( otg.calculate(input, traj) == Result::ErrorInvalidInput );
+    }
+    {
+        RuckigThrow<1> throwing {0.005};
+        OutputParameter<1> output;
+        bool threw_with_certificate {false};
+        try {
+            throwing.update(input, output);
+        } catch (const RuckigError& e) {
+            threw_with_certificate = std::string(e.what()).find("will inevitably") != std::string::npos;
+        }
+        CHECK( threw_with_certificate );
+    }
+
+    // The same obstruction with the tiniest headroom is still real: the
+    // descent bound only weakens by the square of the usable budget.
+    input.current_velocity[0] = 4.99;
+    CHECK( velocity_input_necessarily_violates(input) );
+
+    // Soundness guard: with genuine headroom the near-identical input is
+    // feasible and must solve.
+    input.current_velocity[0] = 4.5;
+    input.current_acceleration[0] = -1.0;
+    input.target_velocity[0] = 3.0;
+    input.target_acceleration[0] = -1.0;
+    CHECK_FALSE( velocity_input_necessarily_violates(input) );
+    {
+        Trajectory<1> traj;
+        CHECK( otg.calculate(input, traj) == Result::Working );
+    }
+
+    // #213 comment input still solves.
+    input.current_velocity[0] = -0.83231789525598288;
+    input.current_acceleration[0] = 0.86184323346242309;
+    input.target_velocity[0] = -2.4267797517064107;
+    input.target_acceleration[0] = -8.5189101093115269;
+    input.max_velocity[0] = 5.0;
+    input.max_acceleration[0] = 9.5189101093115269;
+    input.min_acceleration = std::array<double, 1>{-9.5189101093115269};
+    input.max_jerk[0] = 18.796623608237134;
+    CHECK_FALSE( velocity_input_necessarily_violates(input) );
+    {
+        Trajectory<1> traj;
+        CHECK( otg.calculate(input, traj) == Result::Working );
     }
 }
 
