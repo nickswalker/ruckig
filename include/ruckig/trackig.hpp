@@ -487,7 +487,8 @@ public:
         const auto start = std::chrono::steady_clock::now();
 
         if constexpr (DOFs == 0) {
-            if (degrees_of_freedom != input.degrees_of_freedom || degrees_of_freedom != output.degrees_of_freedom) {
+            if (degrees_of_freedom != input.degrees_of_freedom || degrees_of_freedom != output.degrees_of_freedom
+                || degrees_of_freedom != target.degrees_of_freedom) {
                 if constexpr (throw_error) {
                     throw RuckigError("mismatch in degrees of freedom (vector size).");
                 }

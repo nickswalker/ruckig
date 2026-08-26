@@ -314,6 +314,27 @@ TEST_CASE("[tracking] invalid inputs are refused") {
     CHECK(otg.update(target, input, output) == Result::ErrorInvalidInput);
 }
 
+TEST_CASE("[tracking] mismatched target DoF count is refused") {
+    Trackig<DynamicDOFs> otg {4, 0.01};
+    InputParameter<DynamicDOFs> input {4};
+    OutputParameter<DynamicDOFs> output {4};
+    for (size_t dof = 0; dof < 4; ++dof) {
+        input.max_velocity[dof] = 2.0;
+        input.max_acceleration[dof] = 8.0;
+        input.max_jerk[dof] = 40.0;
+    }
+
+    // A short TargetState must not be read past its end (heap-buffer-overflow):
+    // update guards input/output sizes but previously ignored the target's.
+    TargetState<DynamicDOFs> small {1};
+    small.position[0] = 0.5;
+    CHECK(otg.update(small, input, output) == Result::Error);
+
+    TrackigThrow<DynamicDOFs> otg_throw {4, 0.01};
+    OutputParameter<DynamicDOFs> output_throw {4};
+    CHECK_THROWS(otg_throw.update(small, input, output_throw));
+}
+
 TEST_CASE("[tracking] look-ahead does not degrade tracking") {
     // Item 8, measured: constant-acceleration target extrapolation does NOT
     // cut reversal-point lag (the lead term vanishes where v = 0, and on
