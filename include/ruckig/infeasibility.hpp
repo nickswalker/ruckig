@@ -15,17 +15,15 @@
 //! through an interior instant whose velocity is at least
 //! vf + (af^2 - M^2) / (2*jMax):
 //!   - M = 0 when an acceleration zero-crossing before that instant is
-//!     *guaranteed*: by the sign pattern of the accelerations (a0 > 0, IVT),
-//!     or by the velocity change (vf > v0 means velocity rose somewhere, so a
-//!     was positive somewhere, and ending at af < 0 forces a last downward
-//!     crossing whose trailing stretch sits under the bound);
-//!   - otherwise a stays one-signed; at its last extremum m the remaining
-//!     descent costs (af^2 - m^2) / (2*jMax), weakest at the endpoint
-//!     acceleration closest to zero.
-//! When the forced value leaves the box, no admissible trajectory exists
-//! (#213-body: 4 + (9-1)/6 = 5.33 > vMax = 5). The mirrored rules cover
-//! ascending targets and, via time reversal, the start state (reversal
-//! negates accelerations and swaps the endpoint roles).
+//!     guaranteed by the acceleration signs or by the velocity delta;
+//!   - otherwise the one-signed transition requires at least
+//!     |af^2-a0^2|/(2*jMax) net velocity change, and a requested smaller delta
+//!     itself proves that a zero-crossing must occur, again giving M = 0;
+//!   - otherwise the never-crossing extremum weakens the bound by the
+//!     endpoint acceleration closest to zero.
+//! The mirrored rules cover ascending targets and, via time reversal, the
+//! start state. When the forced value leaves the box, no admissible trajectory
+//! exists (#213-body: 4 + (9-1)/6 = 5.33 > vMax = 5).
 //!
 //! All rules are gated on both endpoint states lying fully inside the
 //! kinematic box -- velocity *and* acceleration. Entry latching keys on the
@@ -112,7 +110,9 @@ inline Certificate evaluate_velocity_start(double v0, double a0, double vf, doub
     // asymmetry between the two directions -- reversal flips which endpoint
     // supplies the reduction.
     if (a0 > 0.0) {
-        const bool crossing_forced = (af < 0.0) || (vf < v0);
+        const double one_signed_delta = std::abs(a0 * a0 - af * af) / (2.0 * jMax);
+        const bool crossing_forced = (af < 0.0) || (vf < v0)
+            || (vf - v0 < one_signed_delta - kSlack);
         const double M = crossing_forced ? 0.0 : std::min(std::abs(af), a0);
         const double bound = v0 + (a0 * a0 - M * M) / (2.0 * jMax);
         if (bound > box.v_max + kSlack) {
@@ -120,7 +120,9 @@ inline Certificate evaluate_velocity_start(double v0, double a0, double vf, doub
         }
     }
     if (a0 < 0.0) {
-        const bool crossing_forced = (af > 0.0) || (vf > v0);
+        const double one_signed_delta = std::abs(a0 * a0 - af * af) / (2.0 * jMax);
+        const bool crossing_forced = (af > 0.0) || (vf > v0)
+            || (v0 - vf < one_signed_delta - kSlack);
         const double M = crossing_forced ? 0.0 : std::max(std::abs(af), -a0);
         const double bound = v0 - (a0 * a0 - M * M) / (2.0 * jMax);
         if (bound < box.v_min - kSlack) {
@@ -139,7 +141,9 @@ inline Certificate evaluate_velocity_target(double v0, double a0, double vf, dou
     }
 
     if (af < 0.0) {
-        const bool crossing_forced = (a0 > 0.0) || (vf > v0);
+        const double one_signed_delta = std::abs(af * af - a0 * a0) / (2.0 * jMax);
+        const bool crossing_forced = (a0 > 0.0) || (vf > v0)
+            || (v0 - vf < one_signed_delta - kSlack);
         const double M = crossing_forced ? 0.0 : std::max(a0, af);
         const double bound = vf + (af * af - M * M) / (2.0 * jMax);
         if (bound > box.v_max + kSlack) {
@@ -147,7 +151,9 @@ inline Certificate evaluate_velocity_target(double v0, double a0, double vf, dou
         }
     }
     if (af > 0.0) {
-        const bool crossing_forced = (a0 < 0.0) || (vf < v0);
+        const double one_signed_delta = std::abs(af * af - a0 * a0) / (2.0 * jMax);
+        const bool crossing_forced = (a0 < 0.0) || (vf < v0)
+            || (vf - v0 < one_signed_delta - kSlack);
         const double M = crossing_forced ? 0.0 : std::min(a0, af);
         const double bound = vf - (af * af - M * M) / (2.0 * jMax);
         if (bound < box.v_min - kSlack) {

@@ -986,6 +986,23 @@ TEST_CASE("velocity-infeasibility-certificates") {
         CHECK( otg.calculate(input, traj) == Result::Working );
     }
 
+    // If the requested velocity drop is smaller than the jerk-limited
+    // one-signed acceleration transition, acceleration must cross zero.
+    // Ending at af < 0 then forces the terminal ascent bound above vMax.
+    input.current_velocity[0] = -4.0939916694998182;
+    input.current_acceleration[0] = -3.9373008779890739;
+    input.target_velocity[0] = -5.3073432633917417;
+    input.target_acceleration[0] = -3.4451842206518752;
+    input.max_velocity[0] = 5.8019690214257018;
+    input.max_acceleration[0] = 4.3364436428944302;
+    input.min_acceleration = std::array<double, 1>{-4.3364436428944302};
+    input.max_jerk[0] = 0.38669738515441088;
+    CHECK( velocity_input_necessarily_violates(input) );
+    {
+        Trajectory<1> traj;
+        CHECK( otg.calculate(input, traj) == Result::ErrorInvalidInput );
+    }
+
     // #213 comment input still solves.
     input.current_velocity[0] = -0.83231789525598288;
     input.current_acceleration[0] = 0.86184323346242309;
