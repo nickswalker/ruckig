@@ -10,6 +10,7 @@
 
 #include <ruckig/error.hpp>
 #include <ruckig/result.hpp>
+#include <ruckig/infeasibility.hpp>
 #include <ruckig/utils.hpp>
 
 namespace ruckig {
@@ -394,6 +395,37 @@ public:
                             throw RuckigError("target velocity " + std::to_string(vf) + " of DoF " + std::to_string(dof) + " undercuts its minimum velocity limit " + std::to_string(vMin) + ".");
                         }
                         return false;
+                    }
+                }
+
+                // Inevitability certificates (see infeasibility.hpp): no
+                // limit-respecting trajectory exists for this state, so
+                // reject up front instead of failing inside step 1. Start-
+                // side rules stay behind the current-state opt-in, matching
+                // the position interface's placement of its v_at_a_zero
+                // checks; target-side rules run whenever targets are
+                // checked. The rules are sound only for third-order control
+                // (finite jerk); the second-order velocity interface has no
+                // descent bound.
+                if (infeasibility::valid_jerk(max_jerk[dof])) {
+                    const infeasibility::Box box {vMin, vMax, aMin, aMax};
+                    if (check_current_state_within_limits) {
+                        const auto cert = infeasibility::evaluate_velocity_start(v0, a0, vf, af, box, max_jerk[dof]);
+                        if (cert.kind != infeasibility::Kind::None) {
+                            if constexpr (throw_validation_error) {
+                                throw RuckigError("DoF " + std::to_string(dof) + " will inevitably reach a velocity " + std::to_string(cert.bound) + " from the current kinematic state that leaves the velocity limits [" + std::to_string(vMin) + ", " + std::to_string(vMax) + "] (" + infeasibility::kind_name(cert.kind) + ").");
+                            }
+                            return false;
+                        }
+                    }
+                    if (check_target_state_within_limits) {
+                        const auto cert = infeasibility::evaluate_velocity_target(v0, a0, vf, af, box, max_jerk[dof]);
+                        if (cert.kind != infeasibility::Kind::None) {
+                            if constexpr (throw_validation_error) {
+                                throw RuckigError("DoF " + std::to_string(dof) + " will inevitably have reached a velocity " + std::to_string(cert.bound) + " on its way to the target kinematic state that leaves the velocity limits [" + std::to_string(vMin) + ", " + std::to_string(vMax) + "] (" + infeasibility::kind_name(cert.kind) + ").");
+                            }
+                            return false;
+                        }
                     }
                 }
             }

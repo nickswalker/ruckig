@@ -11,6 +11,7 @@
 #include <ruckig/block.hpp>
 #include <ruckig/brake.hpp>
 #include <ruckig/error.hpp>
+#include <ruckig/infeasibility.hpp>
 #include <ruckig/input_parameter.hpp>
 #include <ruckig/profile.hpp>
 #include <ruckig/position.hpp>
@@ -783,6 +784,26 @@ public:
                     return Result::ErrorZeroLimits;
 
                 } else {
+                    // Distinguish a refusal the physics forces from an
+                    // internal failure: for the third-order velocity
+                    // interface, a descent-bound certificate proves that no
+                    // limit-respecting trajectory exists, and that answer is
+                    // final -- no nudge retry can help it. Anything else keeps
+                    // the generic step-1 error (a genuine solver finding).
+                    // The certificate reads the input's own endpoints; the
+                    // brake prefix may have changed the state step 1 saw.
+                    if (inp_per_dof_control_interface[dof] == ControlInterface::Velocity && std::isfinite(inp.max_jerk[dof])) {
+                        const double v_min_dof = inp.min_velocity ? inp.min_velocity.value()[dof] : -inp.max_velocity[dof];
+                        const double a_min_dof = inp.min_acceleration ? inp.min_acceleration.value()[dof] : -inp.max_acceleration[dof];
+                        const infeasibility::Box box {v_min_dof, inp.max_velocity[dof], a_min_dof, inp.max_acceleration[dof]};
+                        const auto cert = infeasibility::evaluate_velocity(inp.current_velocity[dof], inp.current_acceleration[dof], inp.target_velocity[dof], inp.target_acceleration[dof], box, inp.max_jerk[dof]);
+                        if (cert.kind != infeasibility::Kind::None) {
+                            if constexpr (throw_error) {
+                                throw RuckigError("no limit-respecting trajectory exists for dof " + std::to_string(dof) + " (" + infeasibility::kind_name(cert.kind) + ": velocity " + std::to_string(cert.bound) + " leaves [" + std::to_string(v_min_dof) + ", " + std::to_string(inp.max_velocity[dof]) + "])");
+                            }
+                            return Result::ErrorInevitableLimitViolation;
+                        }
+                    }
                     if constexpr (throw_error) {
                         throw RuckigError("error in step 1, dof: " + std::to_string(dof) + " input: " + inp.to_string());
                     }

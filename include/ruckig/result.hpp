@@ -14,6 +14,7 @@ enum Result {
     ErrorZeroLimits = -104, ///< The trajectory is not valid due to a conflict with zero limits
     ErrorExecutionTimeCalculation = -110, ///< Error during the extremel time calculation (Step 1)
     ErrorSynchronizationCalculation = -111, ///< Error during the synchronization calculation (Step 2)
+    ErrorInevitableLimitViolation = -112, ///< No limit-respecting trajectory exists for this input (descent-bound certificate, see infeasibility.hpp) -- distinct from an internal Step-1/Step-2 failure
 };
 
 }
