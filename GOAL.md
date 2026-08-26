@@ -192,19 +192,60 @@ accumulate. The empirical closure above therefore reflects structure, not
 sample luck; extending the enumerator past four segments targets only
 brake-domain recoveries.
 
-## Part 4 -- Refusals with certificates
+## Part 4 -- Refusals with certificates -- LANDED (2026-08-25)
 
-2.8% of inputs are classified "both-miss, open": neither solver nor
-enumerator finds anything, but infeasibility is unproven (only sampled).
+The descent-bound argument used to prove #213's body input infeasible is now
+a library-level, machine-checkable certificate engine
+(`include/ruckig/infeasibility.hpp`), consumed by three surfaces:
 
-Automate the descent-bound argument used for #213: for each candidate input,
-derive necessary-excursion bounds (`a^2/(2 jMax)`-class inequalities over
-last-acceleration-zero instants) and emit a machine-checkable certificate.
-Inputs that resist certification stay listed here as open problems rather
-than silently lumped into infeasible.
+1. **`validate_input` (velocity interface, third order).** Target-side rules
+   run whenever targets are checked, start-side rules behind the
+   current-state opt-in -- mirroring the position branch's placement of its
+   `v_at_a_zero` checks. A certified target rejects up front as
+   `ErrorInvalidInput`, front-running what used to be an explicit step-1
+   failure (#213-body now answers `ErrorInvalidInput`). Deliberate divergence
+   from the position branch: the position checks are the upstream
+   conservative heuristic (they reject feasible short trajectories); the
+   velocity branch implements only the sound rules.
+2. **Calculator Step-1 refusal path.** A refusal backed by a certificate
+   returns the new `Result::ErrorInevitableLimitViolation` (-112) instead of
+   the generic `ErrorExecutionTimeCalculation`: loop code can now tell
+   "physics refuses" from "internal failure = finding". Certified inputs skip
+   the nudge retry (the answer is final).
+3. **Reference enumerator.** Classification shares the same engine;
+   sweeps report per-kind certificate counts and fail on cert-conflicts
+   (certificate fired, yet a valid solution exists).
 
-Exit criteria: every non-miss classification in sweeps is either solved,
-rejected by input validation, or accompanied by a certificate.
+Rules (all necessary conditions, gated on both endpoint states lying fully
+inside the kinematic box -- velocity *and* acceleration, because entry
+latching keys on the full state):
+
+- *Boundary-pinned doom*: start at the box edge with acceleration pointing
+  out -- the excursion is immediate.
+- *Last-ascent* (`g = -a` telescoping on saturated jerk arcs): any trajectory
+  into a descending target passes through an interior instant with
+  `v >= vf + (af^2 - M^2)/(2 jMax)`; `M = 0` when `a0 > 0` (zero-crossing
+  forced by continuity), else `M = max(a0, af)` (never-crossing case).
+  Mirrored for ascending targets and, via time reversal, for the start side.
+
+Soundness evidence: the cert-conflict counter caught two unsound drafts --
+(a) certificates gated on velocities only missed that entry latching keys on
+acceleration too (an out-of-acceleration-box start makes every excursion
+pre-entry legal), and (b) the classic unconditional endpoint doom heuristic
+is falsifiable by short trajectories that end before any zero-crossing
+(`v0=-3.80, a0=+4.88, af=+4.52, vmax=4.32, j=0.55` admits a clean 1.27 s
+witness). After both fixes: **zero cert-conflicts across all 14k sweep
+inputs** (seeds 42/6000, 43/4000, 44/4000).
+
+Sweep disposition after landing (same seeds, 14k): clean 5425, violated 0,
+missed 413 (brake domain), suboptimal 692, unverified 22, rejected 6187 --
+of which 1030 carry certificates -- and both-miss 1261, split 404 certified /
+857 open. Every non-clean classification is now solved, rejected by input
+validation (with certificate where applicable), accompanied by a descent-bound
+certificate, or explicitly listed as open (857 both-miss open + 413
+brake-domain misses) rather than silently lumped into infeasible.
+
+Exit criteria: met.
 
 ## Part 5 -- Convergence with `numerical-stability`
 

@@ -142,33 +142,59 @@ Landed changes:
    left uninitialized (`InputParameter<3>` members are stack storage), and the
    velocity interface ignored it entirely.
 
-Consequences: #213's input returns `Result::ErrorExecutionTimeCalculation`
-(explicit safe failure) instead of a velocity-violating profile;
-#213-comment still solves. Random-test inputs whose current/target state
-necessarily violates the limits (unavoidable excursion `>= a^2/(2 jMax)`) are
-accepted as explicit errors via `velocity_input_necessarily_violates` in
-`test/test_target.cpp`; a feasible input failing to solve still fails the
-tests.
+Consequences: #213's input fails explicitly instead of returning a
+velocity-violating profile -- as of the Third Resolution below, with a clean
+`ErrorInvalidInput` validation rejection backed by its target-upward-ascent
+certificate; #213-comment still solves. Random-test inputs whose current or
+target state necessarily violates the limits must be certified
+(`velocity_input_necessarily_violates`, delegating to the same engine); a
+feasible input failing to solve still fails the tests.
 
-## Enumerator sweep results
+## Enumerator sweep results (reclassified 2026-08-25, certificate engine)
 
 | Class | Before | After | Disposition |
 |---|---|---|---|
-| clean | 4171 | **5425** | -- |
-| rejected-invalid | 5312 | 5312 | Correct: target outside limits (finding B, fixed) |
-| both-miss, provably infeasible | 1465 | **1845** | Consistent refusal (boundary-doom criterion; brake-domain reclassification) |
-| suboptimal | 1931 | **692** (-64%) | All out-of-box starts: coast-recovery arcs in the brake domain (see GOAL.md Part 3) |
-| missed solution | 679 | **413** | All out-of-box/doomed starts: brake domain |
-| violated (post-entry) | 171 | **0** | Eliminated by the event-ordering fix |
-| both-miss, open | 361 | 446 | Sampled: infeasible by subtler arguments (descent bound) |
-| unverified | 9 | 22 | Reference coverage gap, negligible |
+| clean | 5425 | **5425** | -- (solver behavior unchanged for solvable inputs) |
+| violated (post-entry) | 0 | **0** | -- |
+| missed (brake domain) | 413 | **413** | Out-of-box/doomed starts; uncertifiable, listed open |
+| suboptimal | 692 | **692** | Coast-recovery arcs in the brake domain (see GOAL.md Part 3) |
+| unverified | 22 | **22** | Reference coverage gap, negligible |
+| rejected-invalid | 5312 | **6187** | Includes **1030 certificate-backed rejections**: target-side descent-bound certificates now front-run in `validate_input` as `ErrorInvalidInput` what used to be explicit step-1 failures |
+| both-miss, certified | 1845* | **404** | Machine-checkable descent-bound certificates (`infeasibility.hpp`) |
+| both-miss, open | 446 | **857** | Honest residue: resists certification, explicitly listed open |
 
-"After" includes the second Resolution sections below plus two later fixes
-recorded in GOAL.md Part 3: the shared event-ordered evaluator
-(`Profile::check_limits_event_ordered`) replacing per-checker limit logic,
-and removal of the stale unconditional plateau-acceleration conjunction that
-rejected brake-covered out-of-box starts' early phases after latching had
-learned to accept them (worth -56% suboptimal on its own).
+\* The old "provably infeasible" count came from doom checks applied without
+the full-box entry-latching gate; those checks fire on inputs that admit valid
+solutions. Sound gating moves most of them to rejected-certified or open.
+
+Zero cert-conflicts across all 14,000 inputs (a certificate firing where the
+enumerator or solver holds a validated solution fails the sweep).
+
+## Third Resolution (landed 2026-08-25): refusals with certificates
+
+1. **Certificate engine** (`include/ruckig/infeasibility.hpp`). All rules are
+   instances of the #213 descent-bound argument. Writing `g = -a`, any
+   trajectory into a descending target passes through an interior instant
+   with `v >= vf + (af^2 - M^2)/(2 jMax)`: `M = 0` when `a0 > 0` (a
+   zero-crossing is forced by continuity; after the last crossing the
+   fastest descent costs `af^2/(2 jMax)`), else `M = max(a0, af)` (a stays
+   non-positive; at its last maximum the remaining descent is weakest).
+   Mirrored rules cover ascending targets and, via time reversal, the start
+   state; a boundary-pinned rule covers starts sitting at the box edge with
+   acceleration pointing out. Every rule requires both endpoint states fully
+   inside the kinematic box: entry latching keys on the *full* state, so an
+   acceleration-out-of-box start makes all excursions pre-entry and no
+   velocity bound says anything.
+2. **`validate_input` velocity branch** runs target-side rules whenever
+   targets are checked and start-side rules behind the current-state opt-in.
+   Unlike the position branch's `v_at_a_zero` heuristic (conservative,
+   rejects feasible short trajectories), only sound rules are implemented;
+   certified targets reject as `ErrorInvalidInput` (#213-body now answers
+   `ErrorInvalidInput` instead of `ErrorExecutionTimeCalculation`).
+3. **Refusal classification.** `Result::ErrorInevitableLimitViolation`
+   (-112) marks step-1 refusals backed by a certificate -- physics refuses,
+   the answer is final, no nudge retry -- while generic
+   `ErrorExecutionTimeCalculation` now means internal failure (a finding).
 
 The headline change: the solver no longer returns a single limit-violating
 trajectory across all 14,000 sweep inputs. The 171 previously-violating cases
@@ -181,15 +207,11 @@ remaining missed or slow case has an out-of-box or physically-doomed state;
 zero in-box misses and zero in-box suboptimals remain** at four-segment
 reference resolution. The apparent ACC1-class and tangential-touch gaps from
 the first histogram were measurement artifacts (reference recoveries that
-deepen pre-existing acceleration violations). The residual is a brake-domain
-composition question -- whether to serve doomed states via composed
-brake-plus-replan -- not a closed-form family gap.
+deepen pre-existing acceleration violations). With the certificate engine in
+place (Third Resolution above) the brake-domain residue is partitioned into
+certified infeasibility, validation-front-run rejections, and an explicitly
+listed open set -- closing GOAL.md Part 4 without changing what solves.
 
-Remaining known limitations, documented deliberately:
-
-- The `v_at_a_zero` inevitability checks in `validate` remain position-only;
-  extending them to the velocity interface would front-run some
-  now-explicit step-1 failures with clean validation errors.
 
 ## Second Resolution (landed on `bug-surface`, same branch)
 
