@@ -391,6 +391,85 @@ TEST_CASE("issue-215-position-extrema") {
     }
 }
 
+TEST_CASE("velocity-interface-position-extrema-unset-target") {
+    // The velocity interface has no target position, so Profile::pf keeps its
+    // 0.0 default. get_position_extrema() used to fold that unset value into
+    // the result and reported a bogus maximum of 0 at t = duration whenever
+    // the whole trajectory runs below the origin (~24% of velocity-interface
+    // inputs). The reported extrema must instead describe the trajectory
+    // itself: contained in nothing narrower than it and covering its sampled
+    // range.
+    Ruckig<1> otg;
+    InputParameter<1> input;
+    input.control_interface = ControlInterface::Velocity;
+    input.current_position[0] = -0.30568729337042161;
+    input.current_velocity[0] = -0.85742004147302309;
+    input.current_acceleration[0] = -0.47731938065476776;
+    input.target_velocity[0] = 0.39170060545114072;
+    input.target_acceleration[0] = -0.13518794773477039;
+    input.max_velocity[0] = 1.0027256818660677;
+    input.min_velocity = {-1.3014871456524642};
+    input.max_acceleration[0] = 0.75291240429717521;
+    input.min_acceleration = {-1.2166655593274494};
+    input.max_jerk[0] = 4.9717274425988993;
+
+    Trajectory<1> trajectory;
+    REQUIRE( otg.calculate(input, trajectory) == Result::Working );
+
+    StandardVector<Bound, 1> reported;
+    trajectory.get_position_extrema(reported);
+
+    const double duration = trajectory.get_duration();
+    double sampled_min = std::numeric_limits<double>::infinity();
+    double sampled_max = -std::numeric_limits<double>::infinity();
+    constexpr int samples = 100000;
+    for (int i = 0; i <= samples; ++i) {
+        double position {0};
+        trajectory.at_time(duration * i / samples, position);
+        sampled_min = std::min(sampled_min, position);
+        sampled_max = std::max(sampled_max, position);
+    }
+
+    // Reported extrema must lie inside the sampled range (up to numerical
+    // dust) and cover it (up to the sampling grid's own undershoot).
+    const double scale = std::max({1.0, std::abs(sampled_min), std::abs(sampled_max)});
+    const double span = sampled_max - sampled_min;
+    CHECK( reported[0].min <= sampled_min + 1e-9 * scale );
+    CHECK( reported[0].max >= sampled_max - 1e-9 * scale );
+    CHECK( reported[0].min >= sampled_min - 1e-4 * span );
+    CHECK( reported[0].max <= sampled_max + 1e-4 * span );
+}
+
+TEST_CASE("independent-min-durations-zeroed-for-disabled-dofs") {
+    // A DoF that is disabled contributes nothing, so its independent minimum
+    // duration must read 0 -- not the value a previous solve on the same
+    // trajectory object left behind for it while enabled.
+    Ruckig<3> otg;
+    InputParameter<3> input;
+    for (int dof = 0; dof < 3; ++dof) {
+        input.current_velocity[dof] = 0.0;
+        input.current_acceleration[dof] = 0.0;
+        input.target_position[dof] = (dof == 0 ? 10.0 : 0.001 * dof);
+        input.max_velocity[dof] = 5.0;
+        input.max_acceleration[dof] = 10.0;
+        input.max_jerk[dof] = 50.0;
+    }
+    input.min_velocity = {-5.0, -5.0, -5.0};
+    input.min_acceleration = {-10.0, -10.0, -10.0};
+
+    Trajectory<3> trajectory;
+    REQUIRE( otg.calculate(input, trajectory) == Result::Working );
+    const auto independent_first = trajectory.get_independent_min_durations();
+    CHECK( independent_first[0] > 0.0 );  // the disabled solve below must differ
+
+    input.enabled[0] = false;
+    REQUIRE( otg.calculate(input, trajectory) == Result::Working );
+    const auto independent_second = trajectory.get_independent_min_durations();
+    CHECK( independent_second[0] == 0.0 );
+    CHECK( independent_second[1] == doctest::Approx(independent_first[1]) );
+    CHECK( independent_second[2] == doctest::Approx(independent_first[2]) );
+}
+
 
 TEST_CASE("position-extrema-random") {
     // The extrema must be exact for arbitrary states, not just for the shapes

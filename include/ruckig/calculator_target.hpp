@@ -584,6 +584,8 @@ private:
 
                 if (best) {
                     profile = *best;
+                    // Keep the endpoint pin consistent after the rewrite.
+                    profile.pf = profile.p.back();
                     return true;
                 }
                 profile = original;
@@ -646,6 +648,10 @@ public:
                 blocks[dof].t_min = 0.0;
                 blocks[dof].a = std::nullopt;
                 blocks[dof].b = std::nullopt;
+                // A disabled DoF contributes nothing, so its independent
+                // minimum duration must be zero -- not whatever an earlier
+                // solve on this trajectory left behind.
+                traj.independent_min_durations[dof] = 0.0;
                 continue;
             }
 
@@ -748,6 +754,22 @@ public:
                     } else {
                         VelocitySecondOrderStep1 step1 {p.v[0], p.vf, inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_velocity[dof], inp_min_velocity[dof]};
                         found_profile = step1.get_profile(p, blocks[dof]);
+                    }
+
+                    // The velocity interface has no target position, so pf
+                    // keeps its 0.0 default. Pin it to each profile's own end
+                    // position: get_position_extrema() folds the endpoint into
+                    // its result, and an unset default would be reported as a
+                    // bogus extremum whenever the whole trajectory runs below
+                    // (or above) the origin. Step 1 delivers its results in
+                    // the block (synchronization later copies one of them out),
+                    // so the block profiles are the ones to pin.
+                    blocks[dof].p_min.pf = blocks[dof].p_min.p.back();
+                    if (blocks[dof].a) {
+                        blocks[dof].a->profile.pf = blocks[dof].a->profile.p.back();
+                    }
+                    if (blocks[dof].b) {
+                        blocks[dof].b->profile.pf = blocks[dof].b->profile.p.back();
                     }
                 } break;
             }
@@ -918,6 +940,13 @@ public:
                         } break;
                     }
 
+                    // Same pin as in step 1: the phase-scaled velocity
+                    // profile's endpoint must be what get_position_extrema()
+                    // reports.
+                    if (inp_per_dof_control_interface[dof] == ControlInterface::Velocity) {
+                        p.pf = p.p.back();
+                    }
+
                     p.limits = p_limiting.limits; // After check method call to set correct limits
                 }
 
@@ -976,6 +1005,10 @@ public:
                         VelocitySecondOrderStep2 step2 {t_profile, p.v[0], p.vf, inp.max_acceleration[dof], inp_min_acceleration[dof], eff_max_velocity[dof], eff_min_velocity[dof]};
                         found_time_synchronization = step2.get_profile(p);
                     }
+
+                    // Same pin as in step 1: the rewritten profile's endpoint
+                    // must be what get_position_extrema() reports.
+                    p.pf = p.p.back();
                 } break;
             }
             if (!found_time_synchronization) {
