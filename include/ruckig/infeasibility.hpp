@@ -1,0 +1,174 @@
+//! Machine-checkable infeasibility certificates for the third-order velocity
+//! interface.
+//!
+//! These are *necessary* conditions: every limit-respecting trajectory must
+//! satisfy them, so a violation of a rule proves that no admissible
+//! trajectory exists for the input. They are deliberately conservative --
+//! they never fire on an input merely because the solver cannot find a
+//! solution. Soundness is checked empirically by the reference-enumerator
+//! sweeps (a certificate firing on an input with a known valid solution is a
+//! cert-conflict and fails the sweep).
+//!
+//! All rules are instances of the descent-bound argument used in the #213
+//! infeasibility proof (doc/profile-strategy-audit.md). Writing g = -a
+//! (dv/dt = -g), any trajectory reaching a descending target (af < 0) passes
+//! through an interior instant whose velocity is at least
+//! vf + (af^2 - M^2) / (2*jMax):
+//!   - M = 0 when a0 > 0: an acceleration zero-crossing is then forced by
+//!     continuity, and after the last crossing the fastest possible descent
+//!     into (af < 0) costs af^2 / (2*jMax);
+//!   - otherwise a stays non-positive; at its last maximum m the remaining
+//!     descent costs (af^2 - m^2) / (2*jMax), weakest at
+//!     m = max(a0, af).
+//! When the forced value leaves the box, no admissible trajectory exists
+//! (#213-body: 4 + (9-1)/6 = 5.33 > vMax = 5). The mirrored rules cover
+//! ascending targets and the start state (via time reversal, which negates
+//! accelerations and swaps the roles of the endpoints).
+//!
+//! All rules are gated on both endpoint states lying fully inside the
+//! kinematic box -- velocity *and* acceleration. Entry latching keys on the
+//! full state: a state whose acceleration starts outside its limits is
+//! pre-entry until the brake recovers it, and every excursion on that way,
+//! however large, is legal by contract. A certificate can only speak once
+//! entry has happened at t = 0, i.e. when the start state is fully in-box;
+//! the mirrored (time-reversed) rules require the same of the target.
+
+#pragma once
+
+#include <cmath>
+#include <limits>
+
+namespace ruckig::infeasibility {
+
+//! Which rule fired; None means the input resists certification (its
+//! refusal -- if any -- stays an open problem rather than a proven
+//! infeasibility).
+enum class Kind {
+    None,
+    StartUpwardDoom,
+    StartDownwardDoom,
+    StartUpwardAscent,
+    StartDownwardAscent,
+    TargetUpwardAscent,
+    TargetDownwardAscent,
+};
+
+//! A fired certificate: which rule, the forced velocity extremum, and the box
+//! edge it necessarily leaves.
+struct Certificate {
+    Kind kind{Kind::None};
+    double bound{0.0};  //!< forced velocity extremum
+    double limit{0.0};  //!< exceeded box edge (vMax or vMin)
+};
+
+//! The kinematic box a certificate speaks about.
+struct Box {
+    double v_min, v_max, a_min, a_max;
+};
+
+inline bool valid_jerk(double jMax) {
+    return std::isfinite(jMax) && jMax > 0.0;
+}
+
+//! Slack matching the enumerator's classification tolerance: closed-form
+//! duration dust sits far below this, genuine headroom far above.
+constexpr double kSlack {1e-9};
+
+inline bool endpoints_in_box(double v0, double a0, double vf, double af, const Box& box) {
+    return v0 <= box.v_max + kSlack && v0 >= box.v_min - kSlack &&
+        vf <= box.v_max + kSlack && vf >= box.v_min - kSlack &&
+        a0 <= box.a_max + kSlack && a0 >= box.a_min - kSlack &&
+        af <= box.a_max + kSlack && af >= box.a_min - kSlack;
+}
+
+//! Rules driven by the start state's own momentum: some interior instant's
+//! velocity must lie above (upward) / below (downward) what the start alone
+//! forces.
+inline Certificate evaluate_velocity_start(double v0, double a0, double vf, double af, const Box& box, double jMax) {
+    if (!valid_jerk(jMax) || !endpoints_in_box(v0, a0, vf, af, box)) {
+        return {};
+    }
+
+    // Pinned at the box edge with acceleration still pointing out of it:
+    // v'(0) = a0 leaves the box immediately, and no jerk budget acts fast
+    // enough to prevent it. Unlike the unchecked a^2/(2*jMax) heuristic,
+    // this fires only when the start sits at the boundary -- strictly
+    // inside, a short enough trajectory can turn the acceleration before
+    // the ascent reaches the edge.
+    if (a0 > 0.0 && v0 >= box.v_max - kSlack) {
+        return {Kind::StartUpwardDoom, v0, box.v_max};
+    }
+    if (a0 < 0.0 && v0 <= box.v_min + kSlack) {
+        return {Kind::StartDownwardDoom, v0, box.v_min};
+    }
+
+    // Time-reversed last-ascent: reversal negates accelerations and swaps
+    // the endpoint roles. Full strength (M = 0) exactly when the opposite
+    // endpoint's acceleration sign forces a zero-crossing of a; otherwise
+    // the never-crossing maximum m can be held only up to the endpoint
+    // acceleration closest to zero, which weakens the bound accordingly.
+    // Note the asymmetry between the two directions -- reversal flips which
+    // endpoint supplies the reduction.
+    if (a0 > 0.0) {
+        const double M = (af < 0.0) ? 0.0 : std::min(std::abs(af), a0);
+        const double bound = v0 + (a0 * a0 - M * M) / (2.0 * jMax);
+        if (bound > box.v_max + kSlack) {
+            return {Kind::StartUpwardAscent, bound, box.v_max};
+        }
+    }
+    if (a0 < 0.0) {
+        const double M = (af > 0.0) ? 0.0 : std::max(std::abs(af), -a0);
+        const double bound = v0 - (a0 * a0 - M * M) / (2.0 * jMax);
+        if (bound < box.v_min - kSlack) {
+            return {Kind::StartDownwardAscent, bound, box.v_min};
+        }
+    }
+
+    return {};
+}
+
+//! Rules about the velocity history any trajectory into the target must have
+//! had.
+inline Certificate evaluate_velocity_target(double v0, double a0, double vf, double af, const Box& box, double jMax) {
+    if (!valid_jerk(jMax) || !endpoints_in_box(v0, a0, vf, af, box)) {
+        return {};
+    }
+
+    if (af < 0.0) {
+        const double M = (a0 > 0.0) ? 0.0 : std::max(a0, af);
+        const double bound = vf + (af * af - M * M) / (2.0 * jMax);
+        if (bound > box.v_max + kSlack) {
+            return {Kind::TargetUpwardAscent, bound, box.v_max};
+        }
+    }
+    if (af > 0.0) {
+        const double M = (a0 < 0.0) ? 0.0 : std::min(a0, af);
+        const double bound = vf - (af * af - M * M) / (2.0 * jMax);
+        if (bound < box.v_min - kSlack) {
+            return {Kind::TargetDownwardAscent, bound, box.v_min};
+        }
+    }
+
+    return {};
+}
+
+//! First firing certificate across both rule sides.
+inline Certificate evaluate_velocity(double v0, double a0, double vf, double af, const Box& box, double jMax) {
+    const Certificate start = evaluate_velocity_start(v0, a0, vf, af, box, jMax);
+    if (start.kind != Kind::None) {
+        return start;
+    }
+    return evaluate_velocity_target(v0, a0, vf, af, box, jMax);
+}
+
+inline const char* kind_name(Kind kind) {
+    switch (kind) {
+        case Kind::StartUpwardAscent: return "start-upward-ascent";
+        case Kind::StartUpwardDoom: return "start-upward-doom";
+        case Kind::StartDownwardDoom: return "start-downward-doom";
+        case Kind::TargetDownwardAscent: return "target-downward-ascent";
+        default: return "none";
+    }
+}
+
+} // namespace ruckig::infeasibility
