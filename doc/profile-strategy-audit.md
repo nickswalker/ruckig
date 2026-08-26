@@ -170,6 +170,21 @@ solutions. Sound gating moves most of them to rejected-certified or open.
 Zero cert-conflicts across all 14,000 inputs (a certificate firing where the
 enumerator or solver holds a validated solution fails the sweep).
 
+### Open-set probe (2026-08-26)
+
+The 857 then-open inputs were probed with a six-segment randomized witness
+search (`--sweep-open`, `--deep-case`; `DEEP_SAMPLES`/`DEEP_TB_SCALE` tune
+it). Outcome: 85 witnesses (all out-of-box starts on five-or-six-segment
+coast-recovery arcs -- feasible, unserved by design), and 301 newly
+certified by strengthening every ascent rule with a delta-v-sign crossing
+guarantee: vf > v0 forces a positive-a excursion somewhere, so a descending
+target (af < 0) has a guaranteed last zero-crossing whose trailing stretch
+carries the full-strength bound M = 0 -- no a0-sign condition needed. The
+in-box open case v0=3.789, a0=1.211, vf=0.924, af=4.057 under vmax=5.862,
+j=1.123 is certified infeasible by it: vf - af^2/(2j) = -6.405 < vMin.
+Residual open set: 556 (~4% of random inputs); next levers are
+entry-state-envelope arguments and deeper search.
+
 ## Third Resolution (landed 2026-08-25): refusals with certificates
 
 1. **Certificate engine** (`include/ruckig/infeasibility.hpp`). All rules are

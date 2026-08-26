@@ -245,7 +245,42 @@ validation (with certificate where applicable), accompanied by a descent-bound
 certificate, or explicitly listed as open (857 both-miss open + 413
 brake-domain misses) rather than silently lumped into infeasible.
 
-Exit criteria: met.
+### Part 4a -- Probing the open set (2026-08-26)
+
+The 857 inputs that resisted certification were probed with a deeper
+witness search (`reference-enumerator --sweep-open`, `--deep-case`): the
+pattern alphabet extends to six segments and swaps the exhaustive
+leading-duration grid for randomized sampling plus seed refinement, under
+progressively longer time bounds. Findings:
+
+- **85 / 857 (~10%) are feasible.** Every witness is an out-of-box start
+  solved by a five-or-six-segment coast-recovery pattern -- exactly the arc
+  class the four-segment reference cannot express. Zero in-box inputs are
+  among them, consistent with the closed in-box frontier. These are brake-
+  domain recoveries no Ruckig family table is required to express; they move
+  from "possibly infeasible" to "known feasible, unserved by design".
+- **301 / 857 (35%) certify under a strengthened rule.** Hand-analysis of a
+  fully in-box open case exposed a crossing guarantee independent of a0's
+  sign: vf > v0 forces velocity to rise somewhere (so a was positive
+  somewhere), which with af < 0 forces a last downward zero-crossing whose
+  trailing stretch sits under the descent bound at full strength M = 0 --
+  and dually for the other three ascent rules. Concretely, the seed-42 case
+  v0=3.789, a0=1.211, vf=0.924, af=4.057, vmax=5.862, j=1.123 is provably
+  infeasible because vf - af^2/(2j) = -6.405 < vMin: any trajectory must dip
+  below the box during the terminal acceleration climb.
+- **556 / 857 (65%) remain open**, ~4% of all random inputs. They resist
+  six-segment randomized search and every current certificate. Next levers,
+  in order of expected yield: entry-state-envelope arguments (characterize
+  the reachable set at first full box entry, then apply the in-box necessary
+  conditions per candidate entry state), and eight-segment search if
+  witnesses are still expected.
+
+Soundness cross-check: after strengthening, the witnessed set is byte-for-byte
+identical (no witness input became certified) and cert-conflicts remain zero
+across all 14k inputs. Post-investigation disposition (seeds 42/6000,
+43/4000, 44/4000): clean 5425, violated 0, missed 413 (brake domain),
+suboptimal 692, unverified 22, rejected 6379 (1222 certified), both-miss
+1069 (513 certified / 556 open).
 
 ## Part 5 -- Convergence with `numerical-stability`
 
