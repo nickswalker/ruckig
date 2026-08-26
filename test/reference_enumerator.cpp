@@ -569,12 +569,188 @@ bool deep_best(const RefProblem& pr, double v0, double a0, double vf, double af,
     return false;
 }
 
+static bool state_inside(const double v, const double a, const oracle::Limits& lim) {
+    return v <= lim.v_max + oracle::kLimitSlack && v >= lim.v_min - oracle::kLimitSlack
+        && a <= lim.a_max + oracle::kLimitSlack && a >= lim.a_min - oracle::kLimitSlack;
+}
+
+static std::pair<double, double> integrate_va(double v, double a, double j, double dt) {
+    return {v + dt * (a + dt * j / 2.0), a + dt * j};
+}
+
+// Find first full-state entry of a recovery prefix. The prefix starts
+// outside the box; each segment is sampled, then the first crossing interval
+// is refined analytically by binary search. The resulting state seeds an
+// independent in-box reference replan.
+static bool first_entry(const Traj& prefix, const RefProblem& pr, double v0, double a0,
+                        double& entry_time, double& entry_v, double& entry_a) {
+    if (state_inside(v0, a0, pr.lim)) return false;
+    double elapsed = 0.0, v = v0, a = a0;
+    for (size_t i = 0; i < prefix.times.size(); ++i) {
+        const double dt = prefix.times[i], j = prefix.jerks[i];
+        if (dt <= 0.0) continue;
+        double previous = 0.0;
+        bool previous_inside = false;
+        for (int k = 1; k <= 64; ++k) {
+            const double current = dt * static_cast<double>(k) / 64.0;
+            const auto [vc, ac] = integrate_va(v, a, j, current);
+            const bool current_inside = state_inside(vc, ac, pr.lim);
+            if (current_inside && !previous_inside) {
+                double lo = previous, hi = current;
+                for (int iter = 0; iter < 60; ++iter) {
+                    const double mid = (lo + hi) / 2.0;
+                    const auto [vm, am] = integrate_va(v, a, j, mid);
+                    if (state_inside(vm, am, pr.lim)) hi = mid;
+                    else lo = mid;
+                }
+                const auto [ve, ae] = integrate_va(v, a, j, hi);
+                entry_time = elapsed + hi;
+                entry_v = ve;
+                entry_a = ae;
+                return true;
+            }
+            previous = current;
+            previous_inside = current_inside;
+        }
+        const auto [ve, ae] = integrate_va(v, a, j, dt);
+        v = ve;
+        a = ae;
+        elapsed += dt;
+    }
+    return false;
+}
+
+static bool envelope_witness(const RefProblem& pr, double v0, double a0, double vf, double af,
+                             Traj& best, double& best_duration, std::mt19937& rng) {
+    const double base_tb = std::min(120.0, (std::abs(af - a0) + std::abs(vf - v0)) / pr.j_max
+                                                  + 2.0 * (pr.lim.a_max - pr.lim.a_min) / pr.j_max
+                                                  + 4.0);
+    const char* env_samples = std::getenv("ENVELOPE_SAMPLES");
+    const int samples = env_samples ? std::max(1, std::atoi(env_samples)) : 2000;
+    int replans = 0;
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    auto try_prefix = [&](const Traj& prefix) {
+        double te{}, ve{}, ae{};
+        if (!first_entry(prefix, pr, v0, a0, te, ve, ae)) return false;
+        ++replans;
+        Traj suffix;
+        double suffix_duration = 0.0;
+        if (!reference_best(pr, ve, ae, vf, af, suffix, suffix_duration)) return false;
+        Traj combined;
+        double remaining = te;
+        for (size_t i = 0; i < prefix.times.size() && remaining > 0.0; ++i) {
+            const double dt = std::min(prefix.times[i], remaining);
+            if (dt > 0.0) {
+                combined.times.push_back(dt);
+                combined.jerks.push_back(prefix.jerks[i]);
+            }
+            remaining -= dt;
+        }
+        combined.times.insert(combined.times.end(), suffix.times.begin(), suffix.times.end());
+        combined.jerks.insert(combined.jerks.end(), suffix.jerks.begin(), suffix.jerks.end());
+        std::vector<Violation> violations;
+        if (!validate_candidate(combined, pr, v0, a0, vf, af, violations)) return false;
+        best = std::move(combined);
+        best_duration = std::accumulate(best.times.begin(), best.times.end(), 0.0);
+        return true;
+    };
+
+    std::vector<Traj> directed;
+    auto add_directed = [&](double j, double dt) {
+        if (dt > 0.0) directed.push_back({std::vector<double>{dt}, std::vector<double>{j}});
+    };
+    const std::array<double, 10> hold_fractions {0.0, 0.05, 0.1, 0.2, 0.35, 0.4, 0.45, 0.47, 0.48, 0.5};
+    auto add_held_recovery = [&](double recovery_jerk, double recovery_time) {
+        for (const double fraction : hold_fractions) {
+            const double hold = base_tb * fraction;
+            directed.push_back({std::vector<double>{hold, recovery_time},
+                                std::vector<double>{0.0, recovery_jerk}});
+        }
+    };
+    auto add_boundary_recovery = [&](double recovery_jerk, double target_a, bool below) {
+        const double recovery_time = (target_a - a0) / recovery_jerk;
+        if (!(recovery_time > 0.0)) return;
+        for (const double fraction : hold_fractions) {
+            const double hold = base_tb * fraction;
+            const double held_v = v0 + hold * a0;
+            const auto [vr, ar] = integrate_va(held_v, a0, recovery_jerk, recovery_time);
+            (void)ar;
+            const double velocity_boundary = below ? pr.lim.v_min : pr.lim.v_max;
+            const double velocity_hold = (velocity_boundary - vr) / target_a;
+            if (velocity_hold > 0.0) {
+                directed.push_back({std::vector<double>{hold, recovery_time, velocity_hold},
+                                    std::vector<double>{0.0, recovery_jerk, 0.0}});
+            } else {
+                directed.push_back({std::vector<double>{hold, recovery_time},
+                                    std::vector<double>{0.0, recovery_jerk}});
+            }
+        }
+    };
+    if (a0 > pr.lim.a_max) add_held_recovery(-pr.j_max, (a0 - pr.lim.a_max) / pr.j_max);
+    if (a0 < pr.lim.a_min) add_held_recovery(pr.j_max, (pr.lim.a_min - a0) / pr.j_max);
+    if (a0 > pr.lim.a_max) add_boundary_recovery(-pr.j_max, -pr.lim.a_max, false);
+    auto add_peak_recovery = [&](double recovery_jerk, double boundary_a, bool below) {
+        const double peak_sign = below ? 1.0 : -1.0;
+        const double peak_limit = std::max(std::abs(boundary_a), std::abs(a0)) * 1.25;
+        for (const double fraction : hold_fractions) {
+            const double hold = base_tb * fraction;
+            for (const double peak_factor : {1.0, 1.05, 1.1, 1.25}) {
+                const double peak_a = peak_sign * std::max(std::abs(boundary_a), std::abs(a0)) * peak_factor;
+                const double t_up = (peak_a - a0) / recovery_jerk;
+                const double t_down = (boundary_a - peak_a) / (-recovery_jerk);
+                if (!(t_up > 0.0) || !(t_down > 0.0) || std::abs(peak_a) > peak_limit) continue;
+                const double held_v = v0 + hold * a0;
+                const auto [v1, a1] = integrate_va(held_v, a0, recovery_jerk, t_up);
+                const auto [v_down, a_down] = integrate_va(v1, peak_a, -recovery_jerk, t_down);
+                (void)a1;
+                (void)a_down;
+                const double velocity_boundary = below ? pr.lim.v_min : pr.lim.v_max;
+                const double dv_down = v_down - v1;
+                const double peak_hold = (velocity_boundary - v1 - dv_down) / peak_a;
+                if (peak_hold > 0.0) {
+                    directed.push_back({std::vector<double>{hold, t_up, peak_hold, t_down},
+                                        std::vector<double>{0.0, recovery_jerk, 0.0, -recovery_jerk}});
+                }
+            }
+        }
+    };
+    if (a0 > pr.lim.a_max) add_peak_recovery(-pr.j_max, -pr.lim.a_max, false);
+    if (a0 < pr.lim.a_min) add_peak_recovery(pr.j_max, pr.lim.a_max, true);
+    if (a0 > pr.lim.a_max) add_boundary_recovery(-pr.j_max, -pr.lim.a_max, false);
+    if (a0 < pr.lim.a_min) add_boundary_recovery(pr.j_max, pr.lim.a_max, true);
+    if (v0 < pr.lim.v_min && a0 > 0.0) add_directed(0.0, (pr.lim.v_min - v0) / a0);
+    if (v0 > pr.lim.v_max && a0 < 0.0) add_directed(0.0, (pr.lim.v_max - v0) / a0);
+    for (const Traj& prefix : directed) {
+        if (try_prefix(prefix)) return true;
+    }
+
+
+    for (int sample = 0; sample < samples && replans < 256; ++sample) {
+        const int len = 1 + static_cast<int>(rng() % 4);
+        double jerks[kPatternMaxLen], times[kPatternMaxLen] = {0.0};
+        int previous = -1;
+        for (int k = 0; k < len; ++k) {
+            int symbol;
+            do { symbol = static_cast<int>(rng() % 3); } while (symbol == previous);
+            previous = symbol;
+            jerks[k] = (symbol == 0) ? pr.j_max : (symbol == 1 ? -pr.j_max : 0.0);
+            times[k] = base_tb * unit(rng);
+        }
+        if (try_prefix({std::vector<double>(times, times + len),
+                        std::vector<double>(jerks, jerks + len)})) return true;
+    }
+    return false;
+}
+
 // Heavy manual probe: --deep-case v0 a0 vf af vmax amax jmax
 int run_deep_case(double v0, double a0, double vf, double af, double vmax, double amax, double jmax) {
     const RefProblem pr{{vmax, -vmax, amax, -amax}, jmax};
     Traj best;
     double dur = 0.0;
-    const bool found = deep_best(pr, v0, a0, vf, af, best, dur);
+    std::mt19937 envelope_rng(42u);
+    const bool found = std::getenv("ENVELOPE_ONLY")
+        ? envelope_witness(pr, v0, a0, vf, af, best, dur, envelope_rng)
+        : deep_best(pr, v0, a0, vf, af, best, dur);
     if (!found) {
         std::printf("no witness found\n");
         return 1;
@@ -884,7 +1060,7 @@ int run_open_sweep(int count, unsigned seed) {
     std::uniform_real_distribution<double> jexp(std::log(0.3), std::log(15.0));
     struct Sample6 { double v0, a0, vf, af, vmax, amax, jmax; };
 
-    int opened = 0, witnessed = 0, in_box_witnessed = 0;
+    int opened = 0, witnessed = 0, in_box_witnessed = 0, envelope_witnessed = 0;
     int in_box_open = 0, out_velocity_open = 0, out_acceleration_open = 0;
     int printed_open = 0, printed_in_box_open = 0;
     std::vector<Sample6> witness_ex;
@@ -930,18 +1106,28 @@ int run_open_sweep(int count, unsigned seed) {
             ++printed_open;
             if (in_box) ++printed_in_box_open;
         }
-        if (std::getenv("OPEN_SKIP_DEEP")) continue;
         Traj witness;
         double wdur = 0.0;
-        if (deep_best(pr, v0, a0, vf, af, witness, wdur)) {
+        bool found_witness = false;
+        if (!std::getenv("OPEN_SKIP_DEEP")) {
+            found_witness = deep_best(pr, v0, a0, vf, af, witness, wdur);
+        }
+        bool used_envelope = false;
+        if (!found_witness && std::getenv("OPEN_ENVELOPE")) {
+            std::mt19937 envelope_rng(static_cast<unsigned>(rng()) ^ static_cast<unsigned>(i * 0x9E3779B9u));
+            found_witness = envelope_witness(pr, v0, a0, vf, af, witness, wdur, envelope_rng);
+            used_envelope = found_witness;
+            if (used_envelope) ++envelope_witnessed;
+        }
+        if (found_witness) {
             ++witnessed;
-            const bool in_box = std::abs(v0) <= vmax && std::abs(a0) <= amax
+            const bool witness_in_box = std::abs(v0) <= vmax && std::abs(a0) <= amax
                 && std::abs(vf) <= vmax && std::abs(af) <= amax;
-            if (in_box) ++in_box_witnessed;
+            if (witness_in_box) ++in_box_witnessed;
             if (witness_ex.size() < 12) {
                 witness_ex.push_back({v0, a0, vf, af, vmax, amax, jmax});
-                std::printf("WITNESS%s v0=%.9g a0=%.9g vf=%.9g af=%.9g vmax=%.6g amax=%.6g jmax=%.6g dur=%.6f segs:",
-                            in_box ? "-INBOX" : "", v0, a0, vf, af, vmax, amax, jmax, wdur);
+                std::printf("WITNESS%s%s v0=%.9g a0=%.9g vf=%.9g af=%.9g vmax=%.6g amax=%.6g jmax=%.6g dur=%.6f segs:",
+                            witness_in_box ? "-INBOX" : "", used_envelope ? "-ENVELOPE" : "", v0, a0, vf, af, vmax, amax, jmax, wdur);
                 for (size_t si = 0; si < witness.times.size(); ++si) {
                     std::printf(" [%.6g s, j=%+.4g]", witness.times[si], witness.jerks[si]);
                 }
@@ -950,8 +1136,8 @@ int run_open_sweep(int count, unsigned seed) {
         }
     }
 
-    std::printf("open-sweep(seed %u): %d inputs | open=%d (in-box=%d out-velocity=%d out-acceleration=%d) witnessed=%d (in-box=%d) still-open=%d\n",
-                seed, count, opened, in_box_open, out_velocity_open, out_acceleration_open, witnessed, in_box_witnessed, opened - witnessed);
+    std::printf("open-sweep(seed %u): %d inputs | open=%d (in-box=%d out-velocity=%d out-acceleration=%d) witnessed=%d (deep=%d envelope=%d in-box=%d) still-open=%d\n",
+                seed, count, opened, in_box_open, out_velocity_open, out_acceleration_open, witnessed, witnessed - envelope_witnessed, envelope_witnessed, in_box_witnessed, opened - witnessed);
     return 0;
 }
 
