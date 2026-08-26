@@ -173,17 +173,24 @@ enumerator or solver holds a validated solution fails the sweep).
 ### Open-set probe (2026-08-26)
 
 The 857 then-open inputs were probed with a six-segment randomized witness
-search (`--sweep-open`, `--deep-case`; `DEEP_SAMPLES`/`DEEP_TB_SCALE` tune
-it). Outcome: 85 witnesses (all out-of-box starts on five-or-six-segment
-coast-recovery arcs -- feasible, unserved by design), and 301 newly
-certified by strengthening every ascent rule with a delta-v-sign crossing
-guarantee: vf > v0 forces a positive-a excursion somewhere, so a descending
-target (af < 0) has a guaranteed last zero-crossing whose trailing stretch
-carries the full-strength bound M = 0 -- no a0-sign condition needed. The
-in-box open case v0=3.789, a0=1.211, vf=0.924, af=4.057 under vmax=5.862,
-j=1.123 is certified infeasible by it: vf - af^2/(2j) = -6.405 < vMin.
-Residual open set: 556 (~4% of random inputs); next levers are
-entry-state-envelope arguments and deeper search.
+search (`--sweep-open`, `--deep-case`). Outcome: 85 witnesses (all
+out-of-box starts on five-or-six-segment coast-recovery arcs -- feasible,
+unserved by design), and 107 additional cases certified by the strengthened
+one-signed transition rule. The latter came from a fully in-box open case: if
+the requested velocity delta is smaller than the jerk-limited one-signed
+acceleration transition `|af^2-a0^2|/(2j)`, acceleration must cross zero; the
+terminal stretch then has the full-strength descent bound `M = 0`. Its
+concrete bound was `vf - af^2/(2j) = -6.405 < vMin`.
+
+An optional eight-segment probe (`DEEP_MAX_LEN=8`) with 1,000 samples per
+pattern added no witness beyond the 85 six-segment results; one full-sample
+seed-42 run confirmed the same result. The remaining 449 opens are
+predominantly entry-latching: 107 were fully in-box before the new rule,
+377 have an out-of-box velocity endpoint, and 86 have an out-of-box
+acceleration endpoint (the categories overlap). The 107 fully in-box cases
+are now covered by the one-signed transition certificate. The 449 residue
+remains open pending a reachable first-full-entry envelope, not silently
+classified as infeasible.
 
 ## Third Resolution (landed 2026-08-25): refusals with certificates
 

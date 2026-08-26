@@ -249,9 +249,9 @@ brake-domain misses) rather than silently lumped into infeasible.
 
 The 857 inputs that resisted certification were probed with a deeper
 witness search (`reference-enumerator --sweep-open`, `--deep-case`): the
-pattern alphabet extends to six segments and swaps the exhaustive
-leading-duration grid for randomized sampling plus seed refinement, under
-progressively longer time bounds. Findings:
+pattern alphabet extends to six segments, with an optional eight-segment
+mode, and swaps the exhaustive leading-duration grid for randomized sampling
+plus seed refinement under progressively longer time bounds. Findings:
 
 - **85 / 857 (~10%) are feasible.** Every witness is an out-of-box start
   solved by a five-or-six-segment coast-recovery pattern -- exactly the arc
@@ -259,28 +259,30 @@ progressively longer time bounds. Findings:
   among them, consistent with the closed in-box frontier. These are brake-
   domain recoveries no Ruckig family table is required to express; they move
   from "possibly infeasible" to "known feasible, unserved by design".
-- **301 / 857 (35%) certify under a strengthened rule.** Hand-analysis of a
-  fully in-box open case exposed a crossing guarantee independent of a0's
-  sign: vf > v0 forces velocity to rise somewhere (so a was positive
-  somewhere), which with af < 0 forces a last downward zero-crossing whose
-  trailing stretch sits under the descent bound at full strength M = 0 --
-  and dually for the other three ascent rules. Concretely, the seed-42 case
-  v0=3.789, a0=1.211, vf=0.924, af=4.057, vmax=5.862, j=1.123 is provably
-  infeasible because vf - af^2/(2j) = -6.405 < vMin: any trajectory must dip
-  below the box during the terminal acceleration climb.
-- **556 / 857 (65%) remain open**, ~4% of all random inputs. They resist
-  six-segment randomized search and every current certificate. Next levers,
-  in order of expected yield: entry-state-envelope arguments (characterize
-  the reachable set at first full box entry, then apply the in-box necessary
-  conditions per candidate entry state), and eight-segment search if
-  witnesses are still expected.
+- **107 / 857 were fully in-box open cases.** They resisted the prior
+  six-segment probe but became certifiable after adding the one-signed
+  transition test: if acceleration stayed one-signed, its jerk-limited
+  endpoint transition requires at least `|af^2-a0^2|/(2j)` net velocity
+  change; a smaller requested delta forces a zero-crossing and activates the
+  full terminal descent bound. The representative
+  `v0=-4.094, a0=-3.937, vf=-5.307, af=-3.445, vmax=5.802, j=0.387`
+  has requested drop 1.213 versus that transition bound; its forced terminal
+  bound is -24.139, below vMin.
+- **107 / 857 additional inputs certify under that transition rule.** All
+  three 14k cert-conflict sweeps remain at zero.
+- **449 / 857 remain open** (~3.2% of all random inputs). Geometry stats
+  classify 377 with an out-of-box velocity endpoint and 86 with an
+  out-of-box acceleration endpoint (categories overlap); the residue is
+  therefore predominantly entry-latching. An optional eight-segment probe
+  added no witness beyond the existing 85, including one full-sample
+  seed-42 run. Next lever: characterize the reachable first-full-entry state
+  envelope, then apply the in-box necessary conditions over that envelope.
 
-Soundness cross-check: after strengthening, the witnessed set is byte-for-byte
-identical (no witness input became certified) and cert-conflicts remain zero
-across all 14k inputs. Post-investigation disposition (seeds 42/6000,
-43/4000, 44/4000): clean 5425, violated 0, missed 413 (brake domain),
-suboptimal 692, unverified 22, rejected 6379 (1222 certified), both-miss
-1069 (513 certified / 556 open).
+Post-investigation disposition (seeds 42/6000, 43/4000, 44/4000): clean
+5425, violated 0, missed 413 (brake domain), suboptimal 692, unverified 22,
+rejected 6451 (1294 certificate-backed), both-miss 997 (548 certified /
+449 open). The witnessed set remains out-of-box only; no witness became
+certified, and cert-conflicts remain zero.
 
 ## Part 5 -- Convergence with `numerical-stability`
 
