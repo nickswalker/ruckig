@@ -55,7 +55,7 @@ using oracle::Violation;
 namespace {
 
 constexpr double kOptSlack = 1.02;   // 2% tolerance on duration comparison
-constexpr int kPatternMaxLen = 6;
+constexpr int kPatternMaxLen = 8;
 constexpr int kGridPoints = 48;      // per free dimension
 constexpr int kTopSeeds = 8;         // grid hits refined per input
 
@@ -534,7 +534,9 @@ bool deep_best(const RefProblem& pr, double v0, double a0, double vf, double af,
         ctx.tb = base_tb * tb_scale;
         ctx.rng = &rng;
 
-        for (int len = 1; len <= kPatternMaxLen; ++len) {
+        const char* env_max_len = std::getenv("DEEP_MAX_LEN");
+        const int max_len = std::clamp(env_max_len ? std::atoi(env_max_len) : 6, 1, kPatternMaxLen);
+        for (int len = 1; len <= max_len; ++len) {
             int patterns = 1;
             for (int k = 0; k < len; ++k) patterns *= 3;
             for (int pi = 0; pi < patterns; ++pi) {
@@ -880,9 +882,11 @@ int run_open_sweep(int count, unsigned seed) {
     std::uniform_real_distribution<double> vmax_dist(0.5, 10.0);
     std::uniform_real_distribution<double> amax_dist(0.5, 10.0);
     std::uniform_real_distribution<double> jexp(std::log(0.3), std::log(15.0));
-
     struct Sample6 { double v0, a0, vf, af, vmax, amax, jmax; };
+
     int opened = 0, witnessed = 0, in_box_witnessed = 0;
+    int in_box_open = 0, out_velocity_open = 0, out_acceleration_open = 0;
+    int printed_open = 0, printed_in_box_open = 0;
     std::vector<Sample6> witness_ex;
 
     for (int i = 0; i < count; ++i) {
@@ -913,9 +917,20 @@ int run_open_sweep(int count, unsigned seed) {
 
         if (result == Result::Working || ref_found || result == Result::ErrorInvalidInput) continue;
         if (necessarily_infeasible(pr, v0, a0, vf, af)) continue;
-
-        // An open case: probe it deeply.
+        // An open case: classify its entry-latching geometry before probing.
         ++opened;
+        const bool in_box = std::abs(v0) <= vmax && std::abs(a0) <= amax
+            && std::abs(vf) <= vmax && std::abs(af) <= amax;
+        if (in_box) ++in_box_open;
+        if (std::abs(v0) > vmax || std::abs(vf) > vmax) ++out_velocity_open;
+        if (std::abs(a0) > amax || std::abs(af) > amax) ++out_acceleration_open;
+        if (printed_open < 8 || (in_box && printed_in_box_open < 8)) {
+            print_case(v0, a0, vf, af, vmax, amax, jmax);
+            std::printf("OPEN-GEOMETRY %s\n", in_box ? "in-box" : "out-of-box");
+            ++printed_open;
+            if (in_box) ++printed_in_box_open;
+        }
+        if (std::getenv("OPEN_SKIP_DEEP")) continue;
         Traj witness;
         double wdur = 0.0;
         if (deep_best(pr, v0, a0, vf, af, witness, wdur)) {
@@ -935,8 +950,8 @@ int run_open_sweep(int count, unsigned seed) {
         }
     }
 
-    std::printf("open-sweep(seed %u): %d inputs | open=%d witnessed=%d (in-box=%d) still-open=%d\n",
-                seed, count, opened, witnessed, in_box_witnessed, opened - witnessed);
+    std::printf("open-sweep(seed %u): %d inputs | open=%d (in-box=%d out-velocity=%d out-acceleration=%d) witnessed=%d (in-box=%d) still-open=%d\n",
+                seed, count, opened, in_box_open, out_velocity_open, out_acceleration_open, witnessed, in_box_witnessed, opened - witnessed);
     return 0;
 }
 
