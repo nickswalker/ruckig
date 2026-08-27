@@ -1,0 +1,90 @@
+name: Dev build
+
+on:
+  push:
+    branches:
+      - dev
+  workflow_dispatch:
+    inputs:
+      full-matrix:
+        description: "Build all supported Python versions/platforms (slow), instead of just cp312"
+        required: true
+        default: false
+        type: boolean
+
+concurrency:
+  group: dev-build-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build-python-wheels:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Build wheels
+      uses: pypa/cibuildwheel@v4.1.0
+      env:
+        CIBW_BUILD: ${{ (github.event_name == 'workflow_dispatch' && inputs.full-matrix) && '*' || 'cp312-*' }}
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: dev-wheels-${{ matrix.os }}-${{ strategy.job-index }}
+        path: wheelhouse/*.whl
+
+
+  make-python-source-dist:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Build SDist
+      run: pipx run build --sdist
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: dev-sdist
+        path: dist/*.tar.gz
+
+
+  publish-dev-release:
+    needs: [build-python-wheels, make-python-source-dist]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - uses: actions/download-artifact@v8
+      with:
+        pattern: dev-*
+        path: dist
+        merge-multiple: true
+
+    - name: Publish dev release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        release_tag="dev-build-${GITHUB_REF_NAME}"
+        gh release delete "$release_tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+        gh release create "$release_tag" \
+          --repo "$GITHUB_REPOSITORY" \
+          --target "$GITHUB_SHA" \
+          --prerelease \
+          --title "Dev build (${GITHUB_REF_NAME} @ ${GITHUB_SHA::8})" \
+          --notes "Automatic build of \`${GITHUB_REF_NAME}\` at ${GITHUB_SHA}. Not a release -- for testing only.
+
+        Install directly, e.g.:
+
+        \`\`\`bash
+        pip install --pre https://github.com/${GITHUB_REPOSITORY}/releases/download/${release_tag}/<wheel-filename>
+        \`\`\`" \
+          dist/*
