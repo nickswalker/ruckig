@@ -857,6 +857,42 @@ static bool constructive_recovery_witness(const RefProblem& pr, double v0, doubl
     return false;
 }
 
+// Entry-face intersection probe: independently solve a prefix into sampled
+// box faces and a suffix from that face to the target, then validate the
+// concatenation. Positive-only evidence; no failure is a certificate.
+static bool entry_face_witness(const RefProblem& pr, double v0, double a0, double vf, double af,
+                               Traj& best, double& best_duration) {
+    const char* env_points = std::getenv("ENTRY_FACE_POINTS");
+    const int points = env_points ? std::max(2, std::atoi(env_points)) : 9;
+    auto try_entry = [&](double ve, double ae) {
+        Traj prefix, suffix;
+        double prefix_duration = 0.0, suffix_duration = 0.0;
+        if (!reference_best(pr, v0, a0, ve, ae, prefix, prefix_duration)) return false;
+        if (!reference_best(pr, ve, ae, vf, af, suffix, suffix_duration)) return false;
+        Traj combined;
+        combined.times = prefix.times;
+        combined.jerks = prefix.jerks;
+        combined.times.insert(combined.times.end(), suffix.times.begin(), suffix.times.end());
+        combined.jerks.insert(combined.jerks.end(), suffix.jerks.begin(), suffix.jerks.end());
+        std::vector<Violation> violations;
+        if (!validate_candidate(combined, pr, v0, a0, vf, af, violations)) return false;
+        best = std::move(combined);
+        best_duration = std::accumulate(best.times.begin(), best.times.end(), 0.0);
+        return true;
+    };
+
+    for (int i = 0; i < points; ++i) {
+        const double fraction = i / static_cast<double>(points - 1);
+        const double a = pr.lim.a_min + fraction * (pr.lim.a_max - pr.lim.a_min);
+        const double v = pr.lim.v_min + fraction * (pr.lim.v_max - pr.lim.v_min);
+        if (try_entry(pr.lim.v_min, a) || try_entry(pr.lim.v_max, a)
+            || try_entry(v, pr.lim.a_min) || try_entry(v, pr.lim.a_max)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Heavy manual probe: --deep-case v0 a0 vf af vmax amax jmax
 int run_deep_case(double v0, double a0, double vf, double af, double vmax, double amax, double jmax) {
     const RefProblem pr{{vmax, -vmax, amax, -amax}, jmax};
@@ -1168,6 +1204,7 @@ int run_sweep(int count, unsigned seed) {
 // (unserved -- brake domain or solver family gap), otherwise it stays open.
 int run_open_sweep(int count, unsigned seed) {
     std::mt19937 rng(seed);
+    std::mt19937 probe_rng(seed ^ 0xA5A5A5A5u);
     std::uniform_real_distribution<double> vel(-8.0, 8.0);
     std::uniform_real_distribution<double> acc(-7.0, 7.0);
     std::uniform_real_distribution<double> vmax_dist(0.5, 10.0);
@@ -1180,6 +1217,7 @@ int run_open_sweep(int count, unsigned seed) {
     int in_box_open = 0, out_velocity_open = 0, out_acceleration_open = 0;
     int printed_open = 0, printed_in_box_open = 0;
     std::vector<Sample6> witness_ex;
+    int face_witnessed = 0;
 
     for (int i = 0; i < count; ++i) {
         const double v0 = vel(rng), vf = vel(rng), a0 = acc(rng);
@@ -1236,10 +1274,16 @@ int run_open_sweep(int count, unsigned seed) {
         }
         bool used_envelope = false;
         if (!found_witness && std::getenv("OPEN_ENVELOPE")) {
-            std::mt19937 envelope_rng(static_cast<unsigned>(rng()) ^ static_cast<unsigned>(i * 0x9E3779B9u));
+            std::mt19937 envelope_rng(static_cast<unsigned>(probe_rng()) ^ static_cast<unsigned>(i * 0x9E3779B9u));
             found_witness = envelope_witness(pr, v0, a0, vf, af, witness, wdur, envelope_rng);
             used_envelope = found_witness;
             if (used_envelope) ++envelope_witnessed;
+        }
+        bool used_face = false;
+        if (!found_witness && std::getenv("OPEN_FACES")) {
+            found_witness = entry_face_witness(pr, v0, a0, vf, af, witness, wdur);
+            used_face = found_witness;
+            if (used_face) ++face_witnessed;
         }
         if (found_witness) {
             ++witnessed;
@@ -1247,9 +1291,8 @@ int run_open_sweep(int count, unsigned seed) {
                 && std::abs(vf) <= vmax && std::abs(af) <= amax;
             if (witness_in_box) ++in_box_witnessed;
             if (witness_ex.size() < 12) {
-                witness_ex.push_back({v0, a0, vf, af, vmax, amax, jmax});
-                std::printf("WITNESS%s%s v0=%.9g a0=%.9g vf=%.9g af=%.9g vmax=%.6g amax=%.6g jmax=%.6g dur=%.6f segs:",
-                            witness_in_box ? "-INBOX" : "", used_envelope ? "-ENVELOPE" : "", v0, a0, vf, af, vmax, amax, jmax, wdur);
+                std::printf("WITNESS%s%s%s%s v0=%.9g a0=%.9g vf=%.9g af=%.9g vmax=%.6g amax=%.6g jmax=%.6g dur=%.6f segs:",
+                            witness_in_box ? "-INBOX" : "", used_constructive ? "-CONSTRUCTIVE" : "", used_envelope ? "-ENVELOPE" : "", used_face ? "-FACE" : "", v0, a0, vf, af, vmax, amax, jmax, wdur);
                 for (size_t si = 0; si < witness.times.size(); ++si) {
                     std::printf(" [%.6g s, j=%+.4g]", witness.times[si], witness.jerks[si]);
                 }
@@ -1258,8 +1301,8 @@ int run_open_sweep(int count, unsigned seed) {
         }
     }
 
-    std::printf("open-sweep(seed %u): %d inputs | open=%d (in-box=%d out-velocity=%d out-acceleration=%d) witnessed=%d (deep=%d constructive=%d envelope=%d in-box=%d) still-open=%d\n",
-                seed, count, opened, in_box_open, out_velocity_open, out_acceleration_open, witnessed, witnessed - constructive_witnessed - envelope_witnessed, constructive_witnessed, envelope_witnessed, in_box_witnessed, opened - witnessed);
+    std::printf("open-sweep(seed %u): %d inputs | open=%d (in-box=%d out-velocity=%d out-acceleration=%d) witnessed=%d (deep=%d constructive=%d envelope=%d face=%d in-box=%d) still-open=%d\n",
+                seed, count, opened, in_box_open, out_velocity_open, out_acceleration_open, witnessed, witnessed - constructive_witnessed - envelope_witnessed - face_witnessed, constructive_witnessed, envelope_witnessed, face_witnessed, in_box_witnessed, opened - witnessed);
     return 0;
 }
 

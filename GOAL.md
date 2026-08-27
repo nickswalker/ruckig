@@ -353,6 +353,14 @@ This rules out that simple two-transition family as the dominant missing
 shape; it does not prove infeasibility. The remaining open cases require
 either more complex recovery ordering or a universal first-entry argument.
 
+The sampled entry-face intersection probe (`OPEN_FACES=1`,
+`ENTRY_FACE_POINTS=3`) independently solved a prefix into each of four box
+faces and a suffix from that face to the target, then validated the
+concatenation. It found **3 additional feasible witnesses** across the 449
+open cases (seeds 42/6000, 43/4000, 44/4000), all out-of-box starts; no
+certificate was inferred from the face scan. This confirms that the
+remaining residue includes recoverable cases, while the finite face grid is
+not an envelope proof.
 ## Part 5 -- Convergence with `numerical-stability`
 
 The branches diverged on shared surfaces: `profile.hpp` checker semantics

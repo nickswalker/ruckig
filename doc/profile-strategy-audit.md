@@ -203,6 +203,12 @@ certificate: the next safe lever is interval/boundary-aware entry-envelope
 analysis rather than broader endpoint bounds. The 449 residue remains
 explicitly open.
 
+The finite entry-face scan (`OPEN_FACES=1`, three points per face) found
+**3 additional feasible witnesses** across the 449 open cases, all with
+out-of-box starts. It is positive evidence only: sampling the four boundary
+faces does not cover the continuous first-entry envelope and cannot certify
+the remaining cases.
+
 ## Third Resolution (landed 2026-08-25): refusals with certificates
 
 1. **Certificate engine** (`include/ruckig/infeasibility.hpp`). All rules are
