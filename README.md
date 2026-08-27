@@ -196,15 +196,24 @@ The `update` function of the Ruckig class returns a Result type that indicates t
 
 State                           | Error Code
 ------------------------------- | ----------
-Working                         | 0
-Finished                        | 1
-Error                           | -1
-ErrorInvalidInput               | -100
-ErrorTrajectoryDuration         | -101
-ErrorPositionalLimits           | -102
-ErrorExecutionTimeCalculation   | -110
-ErrorSynchronizationCalculation | -111
+Working                           0
+Finished                          1
+Error                             -1
+ErrorInvalidInput                 -100
+ErrorTrajectoryDuration           -101
+ErrorPositionalLimits             -102
+ErrorZeroLimits                   -104
+ErrorExecutionTimeCalculation     -110
+ErrorSynchronizationCalculation   -111
+ErrorInevitableLimitViolation     -112
 
+`ErrorInevitableLimitViolation` means the velocity-interface input carries a
+descent-bound certificate proving that no limit-respecting trajectory exists.
+It is distinct from `ErrorExecutionTimeCalculation`, which reports an
+uncertified internal Step-1 calculation failure. Target-side certificates are
+reported as `ErrorInvalidInput` by the validation API for compatibility with
+its boolean contract; callers using `calculate`/`update` should treat either
+certificate-backed result as a physics refusal, not as a numerical failure.
 
 ### Output Parameter
 

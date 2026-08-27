@@ -48,7 +48,9 @@ limited by velocity, acceleration, and jerk constraints.";
         .value("ErrorTrajectoryDuration", Result::ErrorTrajectoryDuration)
         .value("ErrorPositionalLimits", Result::ErrorPositionalLimits)
         .value("ErrorZeroLimits", Result::ErrorZeroLimits)
+        .value("ErrorExecutionTimeCalculation", Result::ErrorExecutionTimeCalculation)
         .value("ErrorSynchronizationCalculation", Result::ErrorSynchronizationCalculation)
+        .value("ErrorInevitableLimitViolation", Result::ErrorInevitableLimitViolation)
         .export_values();
 
     nb::exception<RuckigError>(m, "RuckigError");

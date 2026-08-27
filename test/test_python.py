@@ -125,6 +125,23 @@ def test_enum_vectors():
     inp.per_dof_synchronization = [ruckig.Synchronization.Time, ruckig.Synchronization.Phase]
     inp.per_dof_synchronization[0] = ruckig.Synchronization.No
     assert inp.per_dof_synchronization[1] == ruckig.Synchronization.Phase
+def test_result_enum_complete():
+    expected = {
+        "Working": 0,
+        "Finished": 1,
+        "Error": -1,
+        "ErrorInvalidInput": -100,
+        "ErrorTrajectoryDuration": -101,
+        "ErrorPositionalLimits": -102,
+        "ErrorZeroLimits": -104,
+        "ErrorExecutionTimeCalculation": -110,
+        "ErrorSynchronizationCalculation": -111,
+        "ErrorInevitableLimitViolation": -112,
+    }
+    for name, value in expected.items():
+        result = getattr(ruckig.Result, name)
+        assert int(result) == value
+
 
 
 def test_vector_container_methods():

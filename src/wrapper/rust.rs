@@ -148,6 +148,7 @@ pub enum Result {
     ErrorZeroLimits = -104,
     ErrorExecutionTimeCalculation = -110,
     ErrorSynchronizationCalculation = -111,
+    ErrorInevitableLimitViolation = -112,
 }
 
 impl From<i32> for Result {
@@ -161,6 +162,7 @@ impl From<i32> for Result {
             -104 => Result::ErrorZeroLimits,
             -110 => Result::ErrorExecutionTimeCalculation,
             -111 => Result::ErrorSynchronizationCalculation,
+            -112 => Result::ErrorInevitableLimitViolation,
             _    => Result::Error,
         }
     }
