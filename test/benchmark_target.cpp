@@ -39,7 +39,7 @@ std::tuple<double, double> analyze(const std::vector<double>& v) {
 
 
 template<size_t DOFs, class OTGType>
-void benchmark(size_t n, double number_trajectories, bool verbose = true) {
+void benchmark(size_t n, double number_trajectories, bool velocity = false, bool verbose = true) {
     OTGType ruckig {0.005};
 
     std::normal_distribution<double> position_dist {0.0, 4.0};
@@ -51,8 +51,10 @@ void benchmark(size_t n, double number_trajectories, bool verbose = true) {
     Randomizer<DOFs, decltype(limit_dist)> l { limit_dist, 44 };
 
     InputParameter<DOFs> input;
-    // input.synchronization = Synchronization::None;
-    // input.control_interface = ControlInterface::Velocity;
+    if (velocity) {
+        input.synchronization = Synchronization::None;
+        input.control_interface = ControlInterface::Velocity;
+    }
     std::vector<double> average, worst, global;
 
     // Initial warm-up calculation
@@ -114,8 +116,9 @@ void benchmark(size_t n, double number_trajectories, bool verbose = true) {
     const auto [global_mean, global_std] = analyze(global);
 
     if (verbose) {
-        std::cout << "---" << std::endl;
-        std::cout << "Benchmark for " << ruckig.degrees_of_freedom << " DoFs on " << number_trajectories << " trajectories" << std::endl;
+        std::cout << "Benchmark for " << ruckig.degrees_of_freedom << " DoFs ("
+                  << (velocity ? "velocity" : "position") << ") on "
+                  << number_trajectories << " trajectories" << std::endl;
         std::cout << "Average Calculation Duration " << average_mean << " pm " << average_std << " [µs]" << std::endl;
         std::cout << "Worst Calculation Duration " << worst_mean << " pm " << worst_std << " [µs]" << std::endl;
         std::cout << "End-to-end Calculation Duration " << global_mean << " pm " << global_std << " [µs]" << std::endl;
@@ -134,4 +137,5 @@ int main() {
 
     const size_t DOFs {7};
     benchmark<DOFs, RuckigThrow<DOFs>>(n, number_trajectories);
+    benchmark<3, Ruckig<3>>(n, number_trajectories, true);
 }

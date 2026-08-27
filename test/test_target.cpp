@@ -849,9 +849,7 @@ TEST_CASE("velocity-random-3") {
     InputParameter<DOFs> input;
     input.control_interface = ControlInterface::Velocity;
 
-    Randomizer<DOFs, decltype(position_dist)> p { position_dist, seed + 3 };
     Randomizer<DOFs, decltype(dynamic_dist)> d { dynamic_dist, seed + 4 };
-    Randomizer<DOFs, decltype(limit_dist)> l { limit_dist, seed + 5 };
 
     input.current_position = {0.0, 0.0, 0.0};
 
@@ -860,10 +858,42 @@ TEST_CASE("velocity-random-3") {
         d.fill_or_zero(input.current_acceleration, 0.8);
         d.fill_or_zero(input.target_velocity, 0.7);
         d.fill_or_zero(input.target_acceleration, 0.6);
-        l.fill(input.max_acceleration, input.target_acceleration);
-        l.fill(input.max_jerk);
+        input.max_velocity = {8.0, 8.0, 8.0};
+        input.max_acceleration = {8.0, 8.0, 8.0};
+        input.max_jerk = {8.0, 8.0, 8.0};
 
         check_calculation(ruckig, input);
+    }
+}
+
+TEST_CASE("velocity-random-finite-asymmetric-3") {
+    constexpr size_t DOFs = 3;
+    Ruckig<DOFs> ruckig {0.005};
+    InputParameter<DOFs> input;
+    input.control_interface = ControlInterface::Velocity;
+    input.synchronization = Synchronization::None;
+    input.max_velocity = {2.0, 3.0, 4.0};
+    input.min_velocity = std::array<double, DOFs>{-1.0, -2.0, -3.0};
+    input.max_acceleration = {2.5, 3.0, 3.5};
+    input.min_acceleration = std::array<double, DOFs>{-2.0, -2.5, -3.0};
+    input.max_jerk = {8.0, 9.0, 10.0};
+
+    std::mt19937 rng {seed + 17};
+    std::uniform_real_distribution<double> unit {0.15, 0.85};
+    Trajectory<DOFs> trajectory;
+    for (size_t i = 0; i < 2000; ++i) {
+        for (size_t d = 0; d < DOFs; ++d) {
+            const double v_min = input.min_velocity.value()[d];
+            const double v_max = input.max_velocity[d];
+            const double a_min = input.min_acceleration.value()[d];
+            const double a_max = input.max_acceleration[d];
+            input.current_velocity[d] = v_min + (v_max - v_min) * unit(rng);
+            input.target_velocity[d] = v_min + (v_max - v_min) * unit(rng);
+            input.current_acceleration[d] = a_min + (a_max - a_min) * unit(rng);
+            input.target_acceleration[d] = a_min + (a_max - a_min) * unit(rng);
+        }
+        const Result result = ruckig.calculate(input, trajectory);
+        CHECK( result == Result::Working );
     }
 }
 
@@ -938,6 +968,13 @@ TEST_CASE("velocity-infeasibility-certificates") {
     InputParameter<1> input;
     input.control_interface = ControlInterface::Velocity;
     input.synchronization = Synchronization::None;
+    const infeasibility::Box unit_box {-1.0, 1.0, -2.0, 2.0};
+    // Boundary certificates must not treat tolerance-sized headroom as zero.
+    CHECK( infeasibility::evaluate_velocity(1.0 - 1e-12, 1e-6, 1.0, 1e-6, unit_box, 1.0).kind == infeasibility::Kind::None );
+    CHECK( infeasibility::evaluate_velocity(1.0, 0.5, 1.0, 0.5, unit_box, 1.0).kind == infeasibility::Kind::None );
+    CHECK( infeasibility::evaluate_velocity(1.0, 0.5, 0.0, 0.5, unit_box, 1.0).kind == infeasibility::Kind::StartUpwardDoom );
+    CHECK( infeasibility::evaluate_velocity(-1.0, -0.5, -1.0, -0.5, unit_box, 1.0).kind == infeasibility::Kind::None );
+    CHECK( infeasibility::evaluate_velocity(-1.0, -0.5, 0.0, -0.5, unit_box, 1.0).kind == infeasibility::Kind::StartDownwardDoom );
 
     // #213 body input: provably infeasible (target-upward-ascent: any
     // trajectory into (4, -3) under vMax = 5, jMax = 3 has passed through

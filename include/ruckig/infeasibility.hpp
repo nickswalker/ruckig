@@ -89,17 +89,20 @@ inline Certificate evaluate_velocity_start(double v0, double a0, double vf, doub
     if (!valid_jerk(jMax) || !endpoints_in_box(v0, a0, vf, af, box)) {
         return {};
     }
+    // A zero-duration same-state request is always feasible; a certificate
+    // must not reject it merely because the state sits on a boundary.
+    if (v0 == vf && a0 == af) {
+        return {};
+    }
 
     // Pinned at the box edge with acceleration still pointing out of it:
     // v'(0) = a0 leaves the box immediately, and no jerk budget acts fast
-    // enough to prevent it. Unlike the unchecked a^2/(2*jMax) heuristic,
-    // this fires only when the start sits at the boundary -- strictly
-    // inside, a short enough trajectory can turn the acceleration before
-    // the ascent reaches the edge.
-    if (a0 > 0.0 && v0 >= box.v_max - kSlack) {
+    // enough to prevent it. Require the exact boundary, not tolerance-sized
+    // proximity: a short trajectory from vMax - epsilon can be feasible.
+    if (a0 > 0.0 && v0 >= box.v_max && v0 <= box.v_max + kSlack) {
         return {Kind::StartUpwardDoom, v0, box.v_max};
     }
-    if (a0 < 0.0 && v0 <= box.v_min + kSlack) {
+    if (a0 < 0.0 && v0 <= box.v_min && v0 >= box.v_min - kSlack) {
         return {Kind::StartDownwardDoom, v0, box.v_min};
     }
 
