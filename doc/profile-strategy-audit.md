@@ -209,6 +209,15 @@ out-of-box starts. It is positive evidence only: sampling the four boundary
 faces does not cover the continuous first-entry envelope and cannot certify
 the remaining cases.
 
+The conservative interval envelope probe (`OPEN_INTERVAL=1`,
+`ENTRY_INTERVAL_POINTS=32`) treats the entire closed four-face boundary as
+the possible first-entry set, partitions each face into interval cells, and
+requires one target-side descent certificate to hold for every state in every
+cell. Across all 449 open cases it found **zero interval certificates** and
+zero interval conflicts. The safe overapproximation is too broad to separate
+the remaining cases; sharpening it requires an actual reachable-entry
+analysis rather than more endpoint inequalities.
+
 ## Third Resolution (landed 2026-08-25): refusals with certificates
 
 1. **Certificate engine** (`include/ruckig/infeasibility.hpp`). All rules are

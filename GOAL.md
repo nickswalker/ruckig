@@ -360,7 +360,17 @@ concatenation. It found **3 additional feasible witnesses** across the 449
 open cases (seeds 42/6000, 43/4000, 44/4000), all out-of-box starts; no
 certificate was inferred from the face scan. This confirms that the
 remaining residue includes recoverable cases, while the finite face grid is
-not an envelope proof.
+
+The conservative interval envelope probe (`OPEN_INTERVAL=1`,
+`ENTRY_INTERVAL_POINTS=32`) treats the entire closed four-face boundary as
+the possible first-entry set, partitions each face into interval cells, and
+requires one target-side descent certificate to hold for every state in every
+cell. Across all 449 open cases it found **zero interval certificates** and
+zero interval conflicts. This is a useful negative result: the safe
+overapproximation is too broad to separate the remaining cases, so sharpening
+it requires an actual reachable-entry analysis rather than more endpoint
+inequalities.
+
 ## Part 5 -- Convergence with `numerical-stability`
 
 The branches diverged on shared surfaces: `profile.hpp` checker semantics

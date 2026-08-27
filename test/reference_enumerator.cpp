@@ -893,6 +893,80 @@ static bool entry_face_witness(const RefProblem& pr, double v0, double a0, doubl
     return false;
 }
 
+struct ScalarInterval {
+    double lo, hi;
+};
+
+static double interval_min_square(const ScalarInterval x) {
+    if (x.lo <= 0.0 && x.hi >= 0.0) return 0.0;
+    return std::min(x.lo * x.lo, x.hi * x.hi);
+}
+
+static double interval_max_square(const ScalarInterval x) {
+    return std::max(x.lo * x.lo, x.hi * x.hi);
+}
+
+static double interval_min_abs_square_difference(const ScalarInterval x, double y) {
+    const double d0 = std::abs(x.lo * x.lo - y * y);
+    const double d1 = std::abs(x.hi * x.hi - y * y);
+    const double ay = std::abs(y);
+    if (ay >= std::min(std::abs(x.lo), std::abs(x.hi))
+        && ay <= std::max(std::abs(x.lo), std::abs(x.hi))) {
+        return 0.0;
+    }
+    return std::min(d0, d1);
+}
+
+// Sound target-side certificate over one closed entry-state interval. A cell
+// is accepted only when the same crossing branch is forced for every state in
+// it and the resulting velocity bound is outside the box for every state.
+static bool target_interval_certificate(const RefProblem& pr, const ScalarInterval ve,
+                                        const ScalarInterval ae, double vf, double af) {
+    const double j = pr.j_max;
+    if (!(j > 0.0) || !std::isfinite(j)) return false;
+    const double transition = interval_min_abs_square_difference(ae, af) / (2.0 * j);
+
+    if (af < 0.0) {
+        const bool crossing = ae.lo > 0.0 || vf > ve.hi || ve.hi - vf < transition - 1e-9;
+        if (crossing) return vf + af * af / (2.0 * j) > pr.lim.v_max + 1e-9;
+        const bool no_crossing = ae.hi <= 0.0 && vf <= ve.lo;
+        if (!no_crossing) return false;
+        const ScalarInterval m {std::max(ae.lo, af), std::max(ae.hi, af)};
+        const double bound_lo = vf + (af * af - interval_max_square(m)) / (2.0 * j);
+        return bound_lo > pr.lim.v_max + 1e-9;
+    }
+    if (af > 0.0) {
+        const bool crossing = ae.hi < 0.0 || vf < ve.lo || vf - ve.lo < transition - 1e-9;
+        if (crossing) return vf - af * af / (2.0 * j) < pr.lim.v_min - 1e-9;
+        const bool no_crossing = ae.lo >= 0.0 && vf >= ve.hi;
+        if (!no_crossing) return false;
+        const ScalarInterval m {std::min(ae.lo, af), std::min(ae.hi, af)};
+        const double bound_hi = vf - (af * af - interval_max_square(m)) / (2.0 * j);
+        return bound_hi < pr.lim.v_min - 1e-9;
+    }
+    return false;
+}
+
+static bool entry_boundary_interval_certificate(const RefProblem& pr, double vf, double af) {
+    const char* env_points = std::getenv("ENTRY_INTERVAL_POINTS");
+    const int points = env_points ? std::max(2, std::atoi(env_points)) : 32;
+    for (int i = 0; i < points; ++i) {
+        const double lo = i / static_cast<double>(points);
+        const double hi = (i + 1) / static_cast<double>(points);
+        const ScalarInterval a {pr.lim.a_min + lo * (pr.lim.a_max - pr.lim.a_min),
+                                pr.lim.a_min + hi * (pr.lim.a_max - pr.lim.a_min)};
+        const ScalarInterval v {pr.lim.v_min + lo * (pr.lim.v_max - pr.lim.v_min),
+                                pr.lim.v_min + hi * (pr.lim.v_max - pr.lim.v_min)};
+        if (!target_interval_certificate(pr, {pr.lim.v_min, pr.lim.v_min}, a, vf, af)
+            || !target_interval_certificate(pr, {pr.lim.v_max, pr.lim.v_max}, a, vf, af)
+            || !target_interval_certificate(pr, v, {pr.lim.a_min, pr.lim.a_min}, vf, af)
+            || !target_interval_certificate(pr, v, {pr.lim.a_max, pr.lim.a_max}, vf, af)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Heavy manual probe: --deep-case v0 a0 vf af vmax amax jmax
 int run_deep_case(double v0, double a0, double vf, double af, double vmax, double amax, double jmax) {
     const RefProblem pr{{vmax, -vmax, amax, -amax}, jmax};
@@ -1217,7 +1291,7 @@ int run_open_sweep(int count, unsigned seed) {
     int in_box_open = 0, out_velocity_open = 0, out_acceleration_open = 0;
     int printed_open = 0, printed_in_box_open = 0;
     std::vector<Sample6> witness_ex;
-    int face_witnessed = 0;
+    int face_witnessed = 0, interval_certified = 0, interval_conflicts = 0;
 
     for (int i = 0; i < count; ++i) {
         const double v0 = vel(rng), vf = vel(rng), a0 = acc(rng);
@@ -1260,6 +1334,10 @@ int run_open_sweep(int count, unsigned seed) {
             ++printed_open;
             if (in_box) ++printed_in_box_open;
         }
+        const bool interval_cert = std::getenv("OPEN_INTERVAL")
+            && entry_boundary_interval_certificate(pr, vf, af);
+        if (interval_cert) ++interval_certified;
+
         Traj witness;
         double wdur = 0.0;
         bool found_witness = false;
@@ -1285,6 +1363,7 @@ int run_open_sweep(int count, unsigned seed) {
             used_face = found_witness;
             if (used_face) ++face_witnessed;
         }
+        if (interval_cert && found_witness) ++interval_conflicts;
         if (found_witness) {
             ++witnessed;
             const bool witness_in_box = std::abs(v0) <= vmax && std::abs(a0) <= amax
@@ -1301,9 +1380,9 @@ int run_open_sweep(int count, unsigned seed) {
         }
     }
 
-    std::printf("open-sweep(seed %u): %d inputs | open=%d (in-box=%d out-velocity=%d out-acceleration=%d) witnessed=%d (deep=%d constructive=%d envelope=%d face=%d in-box=%d) still-open=%d\n",
-                seed, count, opened, in_box_open, out_velocity_open, out_acceleration_open, witnessed, witnessed - constructive_witnessed - envelope_witnessed - face_witnessed, constructive_witnessed, envelope_witnessed, face_witnessed, in_box_witnessed, opened - witnessed);
-    return 0;
+    std::printf("open-sweep(seed %u): %d inputs | open=%d (in-box=%d out-velocity=%d out-acceleration=%d) witnessed=%d (deep=%d constructive=%d envelope=%d face=%d in-box=%d) interval-certified=%d interval-conflicts=%d still-open=%d\n",
+                seed, count, opened, in_box_open, out_velocity_open, out_acceleration_open, witnessed, witnessed - constructive_witnessed - envelope_witnessed - face_witnessed, constructive_witnessed, envelope_witnessed, face_witnessed, in_box_witnessed, interval_certified, interval_conflicts, opened - witnessed - interval_certified);
+    return interval_conflicts == 0 ? 0 : 1;
 }
 
 } // namespace
