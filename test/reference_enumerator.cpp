@@ -1119,7 +1119,7 @@ int run_sweep(int count, unsigned seed) {
     dump("CERT-CONFLICT", conflict_ex);
     std::printf("sweep(seed %u): %d inputs | clean=%d missed=%d violated=%d suboptimal=%d unverified=%d rejected=%d (certified=%d) both-miss=%d (certified=%d, open=%d) | cert-conflicts=%d\n",
                 seed, count, clean, missed, violated, suboptimal, unverified, rejected, rejected_certified, both_miss, both_miss_infeasible, both_miss - both_miss_infeasible, cert_conflicts);
-    return cert_conflicts == 0 ? 0 : 1;
+    return (cert_conflicts == 0 && violated == 0) ? 0 : 1;
 }
 
 // Probe the open set: inputs where the solver errors AND the four-segment
@@ -2426,7 +2426,7 @@ int run_sync_sweep_t(int count, unsigned seed) {
     }
     std::printf("  error attribution: common-tf-exists=%d all-solve-no-common-tf=%d partial-ref=%d consistent-refusal=%d\n",
                 err_all_ref, err_no_common_tf, err_partial_ref, err_consistent);
-    return 0;
+    return violation_inputs == 0 ? 0 : 1;
 }
 
 int run_sync_sweep(int count, unsigned seed, int dofs) {

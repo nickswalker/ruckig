@@ -72,12 +72,23 @@ inline bool inside_box_1(double v, double a, const Limits& lim) {
 
 // One constant-jerk interval with exact endpoints. Interior velocity extrema
 // sit exactly where acceleration crosses zero inside the interval.
+
 inline void check_segment_1(double dt, double v0, double a0, double j, const Limits& lim,
                             std::vector<Violation>& out) {
+    const double v1 = v0 + dt * (a0 + dt * j / 2);
+    const double a1 = a0 + dt * j;
+    if (v0 > lim.v_max + kLimitSlack) out.push_back({"velocity above max (boundary)", v0, lim.v_max});
+    if (v0 < lim.v_min - kLimitSlack) out.push_back({"velocity below min (boundary)", v0, lim.v_min});
+    if (v1 > lim.v_max + kLimitSlack) out.push_back({"velocity above max (boundary)", v1, lim.v_max});
+    if (v1 < lim.v_min - kLimitSlack) out.push_back({"velocity below min (boundary)", v1, lim.v_min});
+    if (a0 > lim.a_max + kLimitSlack) out.push_back({"acceleration above max (boundary)", a0, lim.a_max});
+    if (a0 < lim.a_min - kLimitSlack) out.push_back({"acceleration below min (boundary)", a0, lim.a_min});
+    if (a1 > lim.a_max + kLimitSlack) out.push_back({"acceleration above max (boundary)", a1, lim.a_max});
+    if (a1 < lim.a_min - kLimitSlack) out.push_back({"acceleration below min (boundary)", a1, lim.a_min});
     if (j == 0.0) {
         return;
     }
-    if (a0 * (a0 + dt * j) > 0.0) {
+    if (a0 * a1 > 0.0) {
         return; // acceleration does not cross zero inside the interval
     }
     const double tz = -a0 / j;
@@ -114,10 +125,19 @@ inline void validate_trajectory(const Trajectory<1>& traj, const Limits& lim,
     // See the entry-latching note at the top of this file.
     bool entered = inside_box_1(prev.v[0], prev.a[0], lim);
 
+
     for (int k = 1; k <= kSamples; ++k) {
         const Sample<1> cur = sampler.at(duration * k / kSamples);
 
         if (!entered && inside_box_1(cur.v[0], cur.a[0], lim)) {
+            double lo = prev.t, hi = cur.t;
+            for (int iter = 0; iter < 60; ++iter) {
+                const double mid = (lo + hi) / 2.0;
+                const Sample<1> sm = sampler.at(mid);
+                if (inside_box_1(sm.v[0], sm.a[0], lim)) hi = mid;
+                else lo = mid;
+            }
+            prev = sampler.at(hi);
             entered = true;
         }
 

@@ -90,8 +90,13 @@ if(BUILD_TESTS)
 
   add_executable(validation-oracle test/validation_oracle.cpp)
   target_link_libraries(validation-oracle PRIVATE test-dependencies)
+  add_test(NAME validation-oracle COMMAND validation-oracle)
   add_executable(reference-enumerator test/reference_enumerator.cpp)
   target_link_libraries(reference-enumerator PRIVATE test-dependencies)
+  add_test(NAME reference-enumerator-velocity-smoke COMMAND reference-enumerator --sweep 400 42)
+  add_test(NAME reference-enumerator-position-smoke COMMAND reference-enumerator --sweep-position-ref 150 43)
+  add_test(NAME reference-enumerator-position2-smoke COMMAND reference-enumerator --sweep-position2-ref 300 44)
+  add_test(NAME reference-enumerator-sync-smoke COMMAND reference-enumerator --sweep-sync 200 43 2)
 
   add_executable(test-waypoints test/test_waypoints.cpp)
   target_link_libraries(test-waypoints PRIVATE test-dependencies)
