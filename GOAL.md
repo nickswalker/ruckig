@@ -302,6 +302,45 @@ rejected 6451 (1294 certificate-backed), both-miss 997 (548 certified /
 449 open). The witnessed set remains out-of-box only; no witness became
 certified, and cert-conflicts remain zero.
 
+## Plan follow-through -- correctness, contract, and performance (2026-08-26)
+
+Claude's assessment was implemented and measured:
+
+1. **Independent checks now run under CTest.** `validation-oracle`, velocity
+   and position reference smoke sweeps, the second-order position probe, and
+   a synchronization smoke sweep are registered. `reference-enumerator`
+   velocity sweeps now return nonzero for either a certificate conflict or a
+   returned trajectory that violates the independent oracle.
+2. **The oracle checks exact segment endpoints.** Its recursive post-entry
+   interval checker now checks velocity and acceleration at both leaf
+   endpoints, not only sampled top-level points; first entry is refined
+   between samples before post-entry checking begins. This closes the
+   acceleration-boundary resolution hole without changing the entry-latching
+   contract.
+3. **Bindings expose the full result taxonomy.** Python exposes
+   `ErrorExecutionTimeCalculation` and `ErrorInevitableLimitViolation`;
+   Rust maps -112 explicitly. README documents that target-side validation
+   certificates remain `ErrorInvalidInput` for the boolean validation API,
+   while -112 marks a certificate-backed Step-1 refusal.
+4. **Finite/asymmetric velocity coverage landed.** The continuous velocity
+   random test now uses finite limits, and a 2,000-case three-DoF test covers
+   asymmetric velocity and acceleration bounds.
+5. **The target benchmark has a velocity arm.** On this workstation, the
+   current optimized build measured 3-DoF velocity calculation at 1.51 us
+   average / 2.71 us end-to-end over 32,768 trajectories; the existing
+   7-DoF position arm measured 9.99 us / 12.10 us. These are baseline
+   measurements, not cross-machine performance claims.
+
+All registered CTest tests pass, the target suite remains green, the
+validation-oracle pins pass, Rust `cargo check` passes, and the Python result
+enum round-trip check passes against the locally built extension.
+
+The certificate boundary adversarial tests pin exact-boundary doom, zero
+duration same-state requests, and tolerance-sized headroom. The current
+certificate sweeps still report zero conflicts. Do not promote the sampled
+entry-envelope probe into production: it remains a positive-evidence-only
+tool and the remaining 449 cases stay open.
+
 ## Part 5 -- Convergence with `numerical-stability`
 
 The branches diverged on shared surfaces: `profile.hpp` checker semantics
