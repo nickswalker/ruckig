@@ -341,6 +341,18 @@ certificate sweeps still report zero conflicts. Do not promote the sampled
 entry-envelope probe into production: it remains a positive-evidence-only
 tool and the remaining 449 cases stay open.
 
+### Remaining-open constructive probe (2026-08-26)
+
+The open-case tooling also probes a finite constructive family: monotone
+jerk-limited acceleration transitions `a0 -> am -> af` with an optional hold
+at `am`, sampling the acceleration interval boundaries and 32 interior
+values. Every accepted trajectory is independently validated from the
+original state, so a hit would prove feasibility without proving optimality.
+The 449 open cases produced **zero additional witnesses** under this family.
+This rules out that simple two-transition family as the dominant missing
+shape; it does not prove infeasibility. The remaining open cases require
+either more complex recovery ordering or a universal first-entry argument.
+
 ## Part 5 -- Convergence with `numerical-stability`
 
 The branches diverged on shared surfaces: `profile.hpp` checker semantics

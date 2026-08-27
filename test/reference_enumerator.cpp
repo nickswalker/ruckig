@@ -816,6 +816,46 @@ int run_entry_case() {
     }
     return 0;
 }
+// Constructive finite-family probe. It searches monotone jerk transitions
+// a0 -> am -> af with an optional acceleration hold at am. A validated result
+// is a feasibility proof for that input; failure is deliberately not an
+// infeasibility claim.
+static bool constructive_recovery_witness(const RefProblem& pr, double v0, double a0,
+                                          double vf, double af, Traj& best, double& duration) {
+    const double dv = vf - v0;
+    std::vector<double> mids {pr.lim.a_min, pr.lim.a_max, 0.0, a0, af};
+    for (int i = 0; i <= 32; ++i) {
+        mids.push_back(pr.lim.a_min + (pr.lim.a_max - pr.lim.a_min) * i / 32.0);
+    }
+    for (const double am : mids) {
+        for (const double j1 : {-pr.j_max, pr.j_max}) {
+            const double t1 = (am - a0) / j1;
+            if (t1 < -1e-10) continue;
+            for (const double j2 : {-pr.j_max, pr.j_max}) {
+                const double t2 = (af - am) / j2;
+                if (t2 < -1e-10) continue;
+                const double d1 = (am * am - a0 * a0) / (2.0 * j1);
+                const double d2 = (af * af - am * am) / (2.0 * j2);
+                const double transition_delta = d1 + d2;
+                double hold = 0.0;
+                if (std::abs(am) > 1e-10) {
+                    hold = (dv - transition_delta) / am;
+                    if (hold < -1e-10) continue;
+                } else if (std::abs(dv - transition_delta) > 1e-8 * std::max(1.0, std::abs(dv))) {
+                    continue;
+                }
+                Traj candidate{{std::max(t1, 0.0), std::max(hold, 0.0), std::max(t2, 0.0)},
+                               {j1, 0.0, j2}};
+                std::vector<Violation> violations;
+                if (!validate_candidate(candidate, pr, v0, a0, vf, af, violations)) continue;
+                best = std::move(candidate);
+                duration = std::accumulate(best.times.begin(), best.times.end(), 0.0);
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 // Heavy manual probe: --deep-case v0 a0 vf af vmax amax jmax
 int run_deep_case(double v0, double a0, double vf, double af, double vmax, double amax, double jmax) {
@@ -1135,7 +1175,8 @@ int run_open_sweep(int count, unsigned seed) {
     std::uniform_real_distribution<double> jexp(std::log(0.3), std::log(15.0));
     struct Sample6 { double v0, a0, vf, af, vmax, amax, jmax; };
 
-    int opened = 0, witnessed = 0, in_box_witnessed = 0, envelope_witnessed = 0;
+    int opened = 0, witnessed = 0, in_box_witnessed = 0;
+    int envelope_witnessed = 0, constructive_witnessed = 0;
     int in_box_open = 0, out_velocity_open = 0, out_acceleration_open = 0;
     int printed_open = 0, printed_in_box_open = 0;
     std::vector<Sample6> witness_ex;
@@ -1187,6 +1228,12 @@ int run_open_sweep(int count, unsigned seed) {
         if (!std::getenv("OPEN_SKIP_DEEP")) {
             found_witness = deep_best(pr, v0, a0, vf, af, witness, wdur);
         }
+        bool used_constructive = false;
+        if (!found_witness && std::getenv("OPEN_CONSTRUCTIVE")) {
+            found_witness = constructive_recovery_witness(pr, v0, a0, vf, af, witness, wdur);
+            used_constructive = found_witness;
+            if (used_constructive) ++constructive_witnessed;
+        }
         bool used_envelope = false;
         if (!found_witness && std::getenv("OPEN_ENVELOPE")) {
             std::mt19937 envelope_rng(static_cast<unsigned>(rng()) ^ static_cast<unsigned>(i * 0x9E3779B9u));
@@ -1211,8 +1258,8 @@ int run_open_sweep(int count, unsigned seed) {
         }
     }
 
-    std::printf("open-sweep(seed %u): %d inputs | open=%d (in-box=%d out-velocity=%d out-acceleration=%d) witnessed=%d (deep=%d envelope=%d in-box=%d) still-open=%d\n",
-                seed, count, opened, in_box_open, out_velocity_open, out_acceleration_open, witnessed, witnessed - envelope_witnessed, envelope_witnessed, in_box_witnessed, opened - witnessed);
+    std::printf("open-sweep(seed %u): %d inputs | open=%d (in-box=%d out-velocity=%d out-acceleration=%d) witnessed=%d (deep=%d constructive=%d envelope=%d in-box=%d) still-open=%d\n",
+                seed, count, opened, in_box_open, out_velocity_open, out_acceleration_open, witnessed, witnessed - constructive_witnessed - envelope_witnessed, constructive_witnessed, envelope_witnessed, in_box_witnessed, opened - witnessed);
     return 0;
 }
 
